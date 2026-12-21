@@ -29,7 +29,7 @@ async function main() {
 
   const allowedOrigins = cfg.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
   const app = createApp(service, allowedOrigins);
-  const server = app.listen(cfg.PORT, () => {
+  const server = app.listen(cfg.PORT, '0.0.0.0', () => {
     console.log(
       `Twiggy Genie API (${cfg.DATA_MODE}) listening on http://localhost:${cfg.PORT} — seeded ${restaurants.length} restaurants, ${dishes.length} dishes`,
     );

@@ -55,6 +55,8 @@ export interface SearchRestaurantsParams {
   max_price?: number;
   max_total?: number;
   max_eta?: number;
+  min_spice?: number;
+  max_spice?: number;
   min_rating?: number;
   only_open?: boolean;
   sort?: 'rating' | 'eta' | 'price';
@@ -275,10 +277,13 @@ export class CommerceService {
     const needDishFilter =
       params.diet !== undefined ||
       params.jain === true ||
+      params.min_spice !== undefined ||
+      params.max_spice !== undefined ||
       params.max_price !== undefined ||
       params.max_total !== undefined ||
       params.max_eta !== undefined ||
       user.allergens.length > 0;
+      
 
     const allRestaurants = await this.store.listRestaurants();
     const allDishes = needDishFilter || q ? await this.store.listAllDishes() : [];
@@ -313,6 +318,8 @@ export class CommerceService {
           if (!isDietAllowed(effectiveDiet, d)) return false;
           if (params.jain && !d.jain_friendly) return false;
           if (findAllergenConflicts(user.allergens, d.allergens).length > 0) return false;
+          if (params.min_spice !== undefined && d.spice_level < params.min_spice) return false;
+          if (params.max_spice !== undefined && d.spice_level > params.max_spice) return false;
           if (params.max_price !== undefined && d.price > params.max_price) return false;
           if (params.max_total !== undefined && computeTotals(d.price).total > params.max_total) return false;
           if (params.max_eta !== undefined && d.prep_minutes + etaBase.travel_minutes > params.max_eta) return false;

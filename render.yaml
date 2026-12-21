@@ -1,0 +1,21 @@
+# render.yaml
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATA_MODE
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: TOKEN_TTL_HOURS
+        value: "24"
+      - key: CONFIRMATION_TTL_SECONDS
+        value: "300"
+      - key: ORDER_STEP_SECONDS
+        value: "20"
+      - key: ALLOWED_ORIGINS
+        value: "*"

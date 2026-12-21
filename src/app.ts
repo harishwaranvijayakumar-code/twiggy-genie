@@ -2,6 +2,7 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { MAX_QTY_PER_ITEM } from './domain.js';
+import { handleMcpMethodNotAllowed, handleMcpPost } from './mcp.js';
 import { createRateLimiter } from './security.js';
 import type { CommerceService } from './service.js';
 import { AppError, type User } from './types.js';
@@ -76,43 +77,75 @@ const PlaceOrderSchema = z.object({
   idempotency_key: z.string().max(120).optional(),
 });
 
-const toOptionalNum = (v: unknown) => (v === undefined || v === '' ? undefined : Number(v));
+const toOptionalNum = (v: unknown) => {
+  if (v === undefined || v === '') return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+};
 
 export function createApp(service: CommerceService, allowedOrigins: string[]) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
-  app.use(
-    cors({
-      origin: (origin, cb) => {
-        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return cb(null, true);
-        return cb(null, false);
-      },
-      exposedHeaders: ['Mcp-Session-Id'],
-    }),
-  );
+
+  const restCors = cors({
+    origin: (origin, cb) => {
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return cb(null, true);
+      return cb(null, false);
+    },
+    exposedHeaders: ['Mcp-Session-Id'],
+  });
+
+  // Bearer-only MCP endpoint allows browser-based MCP clients (e.g. MCP Inspector) without cookies
+  const mcpCors = cors({
+    origin: true,
+    methods: ['POST', 'GET', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'Mcp-Session-Id', 'Mcp-Protocol-Version', 'Last-Event-ID'],
+    exposedHeaders: ['Mcp-Session-Id'],
+  });
 
   const authLimit = createRateLimiter({ windowMs: 60_000, max: 40 });
   const evalLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
+  const mcpLimit = createRateLimiter({ windowMs: 60_000, max: 180 });
 
-  const requireAuth = async (req: Request, _res: Response, next: NextFunction) => {
-    const auth = req.headers.authorization;
-    if (!auth?.startsWith('Bearer ')) {
-      throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Authorization: Bearer <token> required.' });
+  const makeRequireAuth = (setWwwAuth = false) => async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const auth = req.headers.authorization;
+      if (!auth?.startsWith('Bearer ')) {
+        throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Authorization: Bearer <token> required.' });
+      }
+      const token = auth.slice(7).trim();
+      req.user = await service.authenticateToken(token);
+      req.bearerToken = token;
+      next();
+    } catch (err) {
+      if (setWwwAuth && err instanceof AppError && err.status === 401) {
+        res.setHeader('WWW-Authenticate', 'Bearer realm="twiggy-genie"');
+      }
+      next(err);
     }
-    const token = auth.slice(7).trim();
-    req.user = await service.authenticateToken(token);
-    req.bearerToken = token;
-    next();
   };
 
-  app.get('/healthz', async (_req, res) => {
+  const requireAuth = makeRequireAuth(false);
+  const requireMcpAuth = makeRequireAuth(true);
+
+  app.get('/healthz', restCors, async (_req, res) => {
     const dbOk = await service.store.ping();
     const counts = await service.store.getCatalogCounts();
     res.json({ ok: dbOk, db: dbOk ? 'up' : 'down', uptime_s: Math.round(process.uptime()), ...counts });
   });
 
-  // --- Auth & Eval Token ---
+  // --- Remote MCP Server (Streamable HTTP, per-user bearer auth) ---
+  app.use('/mcp', mcpCors);
+  app.post('/mcp', mcpLimit, requireMcpAuth, async (req, res) => {
+    await handleMcpPost(req, res, service);
+  });
+  app.get('/mcp', handleMcpMethodNotAllowed);
+  app.delete('/mcp', handleMcpMethodNotAllowed);
+
+  // --- REST API ---
+  app.use('/api', restCors);
+
   app.post('/api/auth/signup', authLimit, async (req, res) => {
     const body = SignupSchema.parse(req.body);
     res.status(201).json(await service.signup(body));
@@ -138,7 +171,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.status(201).json(await service.createEvalToken(body));
   });
 
-  // --- Profile ---
   app.get('/api/profile', requireAuth, (req, res) => {
     res.json(service.getProfile(req.user!));
   });
@@ -148,7 +180,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(await service.updateProfile(req.user!, body));
   });
 
-  // --- Catalogue ---
   app.get('/api/restaurants', requireAuth, async (req, res) => {
     const q = req.query;
     const data = await service.searchRestaurants(req.user!, {
@@ -157,6 +188,8 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
       query: typeof q.query === 'string' ? q.query : undefined,
       diet: typeof q.diet === 'string' ? DietEnum.parse(q.diet) : undefined,
       jain: q.jain === 'true',
+      min_spice: toOptionalNum(q.min_spice),
+      max_spice: toOptionalNum(q.max_spice),
       max_price: toOptionalNum(q.max_price),
       max_total: toOptionalNum(q.max_total),
       max_eta: toOptionalNum(q.max_eta),
@@ -181,7 +214,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(data);
   });
 
-  // --- Cart ---
   app.get('/api/cart', requireAuth, async (req, res) => {
     res.json(await service.viewCart(req.user!));
   });
@@ -204,7 +236,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(await service.clearCart(req.user!));
   });
 
-  // --- Orders & 2-Stage Confirmation ---
   app.post('/api/orders/preview', requireAuth, async (req, res) => {
     const body = PreviewSchema.parse(req.body ?? {});
     res.json(await service.previewOrder(req.user!, body));
@@ -231,7 +262,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(await service.cancelOrder(req.user!, String(req.params.id)));
   });
 
-  // --- Central Error Handler ---
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppError) {
       return res.status(err.status).json({
@@ -246,6 +276,9 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
           details: { issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) },
         },
       });
+    }
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Malformed JSON body.' } });
     }
     console.error('Unhandled error:', err);
     return res.status(500).json({

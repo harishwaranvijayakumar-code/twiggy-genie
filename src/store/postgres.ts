@@ -1,0 +1,501 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import pg from 'pg';
+import {
+  AppError,
+  type CartRecord,
+  type CommerceStore,
+  type ConfirmationRecord,
+  type Dish,
+  type OrderItemSnapshot,
+  type OrderRecord,
+  type OrderStatus,
+  type PlaceOrderInput,
+  type Restaurant,
+  type User,
+} from '../types.js';
+
+const { Pool } = pg;
+
+function mapUser(row: Record<string, any>): User {
+  return {
+    id: row.id,
+    email: row.email,
+    password_hash: row.password_hash,
+    name: row.name,
+    address: row.address,
+    city: row.city,
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    diet: row.diet,
+    allergens: row.allergens ?? [],
+    default_budget: row.default_budget == null ? null : Number(row.default_budget),
+    is_eval: Boolean(row.is_eval),
+    is_guest: Boolean(row.is_guest),
+    created_at: new Date(row.created_at),
+  };
+}
+
+function mapOrder(row: Record<string, any>): OrderRecord {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    restaurant_id: row.restaurant_id,
+    confirmation_id: row.confirmation_id ?? null,
+    idempotency_key: row.idempotency_key ?? null,
+    items: (row.items_json ?? []) as OrderItemSnapshot[],
+    subtotal: Number(row.subtotal),
+    gst: Number(row.gst),
+    delivery_fee: Number(row.delivery_fee),
+    total: Number(row.total),
+    delivery_address: row.delivery_address,
+    eta_minutes: Number(row.eta_minutes),
+    status: row.status,
+    placed_at: new Date(row.placed_at),
+    cancelled_at: row.cancelled_at ? new Date(row.cancelled_at) : null,
+  };
+}
+
+function mapConfirmation(row: Record<string, any>): ConfirmationRecord {
+  return {
+    confirmation_id: row.confirmation_id,
+    user_id: row.user_id,
+    cart_hash: row.cart_hash,
+    address_hash: row.address_hash,
+    stage: Number(row.stage) as 1 | 2,
+    requires_reconfirmation: Boolean(row.requires_reconfirmation),
+    computed_total: Number(row.computed_total),
+    parent_confirmation_id: row.parent_confirmation_id ?? null,
+    expires_at: new Date(row.expires_at),
+    used_at: row.used_at ? new Date(row.used_at) : null,
+    created_at: new Date(row.created_at),
+  };
+}
+
+export class PostgresStore implements CommerceStore {
+  private pool: pg.Pool;
+
+  constructor(databaseUrl: string) {
+    this.pool = new Pool({
+      connectionString: databaseUrl,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+    });
+  }
+
+  async migrate(sqlPath = join(process.cwd(), 'migrations', '001_init.sql')): Promise<void> {
+    const sql = readFileSync(sqlPath, 'utf8');
+    await this.pool.query(sql);
+  }
+
+  async ping(): Promise<boolean> {
+    await this.pool.query('SELECT 1');
+    return true;
+  }
+
+  async seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const r of restaurants) {
+        await client.query(
+          `INSERT INTO restaurants (id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name, city = EXCLUDED.city, cuisine = EXCLUDED.cuisine,
+             description = EXCLUDED.description, lat = EXCLUDED.lat, lng = EXCLUDED.lng,
+             rating = EXCLUDED.rating, open_hours = EXCLUDED.open_hours,
+             is_open = EXCLUDED.is_open, price_band = EXCLUDED.price_band`,
+          [r.id, r.name, r.city, r.cuisine, r.description, r.lat, r.lng, r.rating, r.open_hours, r.is_open, r.price_band],
+        );
+      }
+      // Batch dishes in chunks of 250 for fast Neon startup
+      for (let i = 0; i < dishes.length; i += 250) {
+        const chunk = dishes.slice(i, i + 250);
+        const values: unknown[] = [];
+        const placeholders = chunk.map((d, idx) => {
+          const b = idx * 10;
+          values.push(
+            d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
+            d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating,
+          );
+          return `($${b+1},$${b+2},$${b+3},$${b+4},$${b+5},$${b+6},$${b+7},$${b+8},$${b+9},$${b+10})`;
+        });
+        await client.query(
+          `INSERT INTO dishes (id, restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating)
+           VALUES ${placeholders.join(',')}
+           ON CONFLICT (id) DO UPDATE SET
+             restaurant_id = EXCLUDED.restaurant_id, name = EXCLUDED.name, veg_type = EXCLUDED.veg_type,
+             jain_friendly = EXCLUDED.jain_friendly, spice_level = EXCLUDED.spice_level,
+             allergens = EXCLUDED.allergens, price = EXCLUDED.price,
+             prep_minutes = EXCLUDED.prep_minutes, rating = EXCLUDED.rating`,
+          values,
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getCatalogCounts(): Promise<{ restaurants: number; dishes: number }> {
+    const r = await this.pool.query('SELECT COUNT(*)::int AS c FROM restaurants');
+    const d = await this.pool.query('SELECT COUNT(*)::int AS c FROM dishes');
+    return { restaurants: r.rows[0].c, dishes: d.rows[0].c };
+  }
+
+  async listRestaurants(): Promise<Restaurant[]> {
+    const { rows } = await this.pool.query('SELECT * FROM restaurants ORDER BY id ASC');
+    return rows.map((r) => ({ ...r, lat: Number(r.lat), lng: Number(r.lng), rating: Number(r.rating), price_band: Number(r.price_band) }));
+  }
+
+  async getRestaurant(id: string): Promise<Restaurant | null> {
+    const { rows } = await this.pool.query('SELECT * FROM restaurants WHERE id = $1', [id]);
+    const r = rows[0];
+    return r ? { ...r, lat: Number(r.lat), lng: Number(r.lng), rating: Number(r.rating), price_band: Number(r.price_band) } : null;
+  }
+
+  async listDishesByRestaurant(restaurantId: string): Promise<Dish[]> {
+    const { rows } = await this.pool.query('SELECT * FROM dishes WHERE restaurant_id = $1 ORDER BY id ASC', [restaurantId]);
+    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+  }
+
+  async listAllDishes(): Promise<Dish[]> {
+    const { rows } = await this.pool.query('SELECT * FROM dishes ORDER BY id ASC');
+    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+  }
+
+  async getDish(id: string): Promise<Dish | null> {
+    const { rows } = await this.pool.query('SELECT * FROM dishes WHERE id = $1', [id]);
+    const d = rows[0];
+    return d ? { ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] } : null;
+  }
+
+  async getDishesByIds(ids: string[]): Promise<Dish[]> {
+    if (ids.length === 0) return [];
+    const { rows } = await this.pool.query('SELECT * FROM dishes WHERE id = ANY($1::text[])', [ids]);
+    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+  }
+
+  async createUser(user: User): Promise<User> {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO users (id, email, password_hash, name, address, city, lat, lng, diet, allergens, default_budget, is_eval, is_guest)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [
+          user.id, user.email.toLowerCase(), user.password_hash, user.name, user.address,
+          user.city, user.lat, user.lng, user.diet, user.allergens, user.default_budget,
+          user.is_eval, user.is_guest,
+        ],
+      );
+      return mapUser(rows[0]!);
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        throw new AppError({ status: 409, code: 'EMAIL_EXISTS', message: 'An account with this email already exists.' });
+      }
+      throw err;
+    }
+  }
+
+  async findUserByEmail(email: string): Promise<User | null> {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async findUserById(id: string): Promise<User | null> {
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE id = $1', [id]);
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async updateUserProfile(
+    id: string,
+    patch: Partial<Pick<User, 'name' | 'address' | 'city' | 'lat' | 'lng' | 'diet' | 'allergens' | 'default_budget'>>,
+  ): Promise<User | null> {
+    const keys = Object.keys(patch) as (keyof typeof patch)[];
+    if (keys.length === 0) return this.findUserById(id);
+    const sets: string[] = [];
+    const vals: unknown[] = [];
+    keys.forEach((k, i) => {
+      sets.push(`${k} = $${i + 1}`);
+      vals.push(patch[k]);
+    });
+    vals.push(id);
+    const { rows } = await this.pool.query(
+      `UPDATE users SET ${sets.join(', ')} WHERE id = $${vals.length} RETURNING *`,
+      vals,
+    );
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async saveToken(tokenHash: string, userId: string, expiresAt: Date): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO auth_tokens (token_hash, user_id, expires_at) VALUES ($1,$2,$3)',
+      [tokenHash, userId, expiresAt],
+    );
+  }
+
+  async findUserByTokenHash(tokenHash: string, now: Date): Promise<User | null> {
+    const { rows } = await this.pool.query(
+      `SELECT u.* FROM auth_tokens t JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = $1 AND t.expires_at > $2`,
+      [tokenHash, now],
+    );
+    return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async deleteToken(tokenHash: string): Promise<void> {
+    await this.pool.query('DELETE FROM auth_tokens WHERE token_hash = $1', [tokenHash]);
+  }
+
+  async getCart(userId: string): Promise<CartRecord> {
+    const cRes = await this.pool.query('SELECT * FROM carts WHERE user_id = $1', [userId]);
+    if (!cRes.rows[0]) return { user_id: userId, restaurant_id: null, items: [], updated_at: new Date() };
+    const iRes = await this.pool.query(
+      'SELECT dish_id, quantity FROM cart_items WHERE cart_user_id = $1 ORDER BY dish_id ASC',
+      [userId],
+    );
+    return {
+      user_id: userId,
+      restaurant_id: cRes.rows[0].restaurant_id,
+      items: iRes.rows.map((r) => ({ dish_id: r.dish_id, quantity: Number(r.quantity) })),
+      updated_at: new Date(cRes.rows[0].updated_at),
+    };
+  }
+
+  async setCartItem(userId: string, restaurantId: string, dishId: string, quantity: number): Promise<CartRecord> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO carts (user_id, restaurant_id, updated_at) VALUES ($1,$2,NOW())
+         ON CONFLICT (user_id) DO UPDATE SET restaurant_id = EXCLUDED.restaurant_id, updated_at = NOW()`,
+        [userId, restaurantId],
+      );
+      await client.query(
+        `INSERT INTO cart_items (cart_user_id, dish_id, quantity) VALUES ($1,$2,$3)
+         ON CONFLICT (cart_user_id, dish_id) DO UPDATE SET quantity = EXCLUDED.quantity`,
+        [userId, dishId, quantity],
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return this.getCart(userId);
+  }
+
+  async removeCartItem(userId: string, dishId: string): Promise<CartRecord> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1 AND dish_id = $2', [userId, dishId]);
+      const rem = await client.query('SELECT COUNT(*)::int AS c FROM cart_items WHERE cart_user_id = $1', [userId]);
+      if (rem.rows[0].c === 0) {
+        await client.query('UPDATE carts SET restaurant_id = NULL, updated_at = NOW() WHERE user_id = $1', [userId]);
+      } else {
+        await client.query('UPDATE carts SET updated_at = NOW() WHERE user_id = $1', [userId]);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return this.getCart(userId);
+  }
+
+  async clearCart(userId: string): Promise<CartRecord> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1', [userId]);
+      await client.query(
+        `INSERT INTO carts (user_id, restaurant_id, updated_at) VALUES ($1,NULL,NOW())
+         ON CONFLICT (user_id) DO UPDATE SET restaurant_id = NULL, updated_at = NOW()`,
+        [userId],
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    return this.getCart(userId);
+  }
+
+  async saveConfirmation(record: ConfirmationRecord): Promise<ConfirmationRecord> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO order_confirmations (
+         confirmation_id, user_id, cart_hash, address_hash, stage,
+         requires_reconfirmation, computed_total, parent_confirmation_id, expires_at, used_at, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [
+        record.confirmation_id, record.user_id, record.cart_hash, record.address_hash,
+        record.stage, record.requires_reconfirmation, record.computed_total,
+        record.parent_confirmation_id, record.expires_at, record.used_at, record.created_at,
+      ],
+    );
+    return mapConfirmation(rows[0]!);
+  }
+
+  async getConfirmation(confirmationId: string, userId: string): Promise<ConfirmationRecord | null> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM order_confirmations WHERE confirmation_id = $1 AND user_id = $2',
+      [confirmationId, userId],
+    );
+    return rows[0] ? mapConfirmation(rows[0]) : null;
+  }
+
+  async invalidateConfirmations(userId: string, now: Date): Promise<void> {
+    await this.pool.query(
+      `UPDATE order_confirmations SET expires_at = $2
+       WHERE user_id = $1 AND used_at IS NULL AND expires_at > $3`,
+      [userId, new Date(now.getTime() - 1000), now],
+    );
+  }
+
+  async findOrderByIdempotency(userId: string, key: string): Promise<OrderRecord | null> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2',
+      [userId, key],
+    );
+    return rows[0] ? mapOrder(rows[0]) : null;
+  }
+
+  async placeOrderAtomic(input: PlaceOrderInput): Promise<{ order: OrderRecord; replayed: boolean }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (input.idempotencyKey) {
+        const idemRes = await client.query(
+          'SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2',
+          [input.userId, input.idempotencyKey],
+        );
+        if (idemRes.rows[0]) {
+          await client.query('COMMIT');
+          return { order: mapOrder(idemRes.rows[0]), replayed: true };
+        }
+      }
+
+      const uRes = await client.query('SELECT * FROM users WHERE id = $1 FOR SHARE', [input.userId]);
+      if (!uRes.rows[0]) throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'User not found.' });
+      const user = mapUser(uRes.rows[0]);
+
+      const confRes = await client.query(
+        'SELECT * FROM order_confirmations WHERE confirmation_id = $1 AND user_id = $2 FOR UPDATE',
+        [input.confirmationId, input.userId],
+      );
+      if (!confRes.rows[0]) {
+        throw new AppError({
+          status: 404,
+          code: 'CONFIRMATION_NOT_FOUND',
+          message: 'Confirmation ID not found for this user. Call preview_order first.',
+        });
+      }
+      const confirmation = mapConfirmation(confRes.rows[0]);
+
+      const cartRes = await client.query('SELECT * FROM carts WHERE user_id = $1 FOR UPDATE', [input.userId]);
+      if (!cartRes.rows[0]?.restaurant_id) {
+        throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cart is empty.' });
+      }
+      const itemsRes = await client.query(
+        'SELECT dish_id, quantity FROM cart_items WHERE cart_user_id = $1 ORDER BY dish_id ASC',
+        [input.userId],
+      );
+      if (itemsRes.rows.length === 0) {
+        throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cart is empty.' });
+      }
+      const cart: CartRecord = {
+        user_id: input.userId,
+        restaurant_id: cartRes.rows[0].restaurant_id,
+        items: itemsRes.rows.map((r) => ({ dish_id: r.dish_id, quantity: Number(r.quantity) })),
+        updated_at: new Date(cartRes.rows[0].updated_at),
+      };
+
+      const rRes = await client.query('SELECT * FROM restaurants WHERE id = $1 FOR SHARE', [cart.restaurant_id]);
+      if (!rRes.rows[0]) throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: 'Restaurant not found.' });
+      const restaurant: Restaurant = {
+        ...rRes.rows[0],
+        lat: Number(rRes.rows[0].lat),
+        lng: Number(rRes.rows[0].lng),
+        rating: Number(rRes.rows[0].rating),
+        price_band: Number(rRes.rows[0].price_band),
+      };
+
+      const dIds = cart.items.map((i) => i.dish_id);
+      const dRes = await client.query('SELECT * FROM dishes WHERE id = ANY($1::text[])', [dIds]);
+      const dishesById = new Map<string, Dish>(
+        dRes.rows.map((d) => [d.id, { ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }]),
+      );
+
+      const computed = input.validateSnapshot({ user, cart, restaurant, dishesById, confirmation });
+
+      await client.query('UPDATE order_confirmations SET used_at = $2 WHERE confirmation_id = $1', [
+        confirmation.confirmation_id,
+        input.now,
+      ]);
+
+      const oRes = await client.query(
+        `INSERT INTO orders (
+           id, user_id, restaurant_id, confirmation_id, idempotency_key, items_json,
+           subtotal, gst, delivery_fee, total, delivery_address, eta_minutes, status, placed_at
+         ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'PLACED',$13) RETURNING *`,
+        [
+          input.newOrderId, user.id, restaurant.id, confirmation.confirmation_id,
+          input.idempotencyKey ?? null, JSON.stringify(computed.items),
+          computed.subtotal, computed.gst, computed.delivery_fee, computed.total,
+          user.address, computed.eta_minutes, input.now,
+        ],
+      );
+
+      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1', [user.id]);
+      await client.query('UPDATE carts SET restaurant_id = NULL, updated_at = NOW() WHERE user_id = $1', [user.id]);
+      await client.query('COMMIT');
+      return { order: mapOrder(oRes.rows[0]!), replayed: false };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listOrdersByUser(userId: string): Promise<OrderRecord[]> {
+    const { rows } = await this.pool.query(
+      'SELECT * FROM orders WHERE user_id = $1 ORDER BY placed_at DESC',
+      [userId],
+    );
+    return rows.map(mapOrder);
+  }
+
+  async getOrderById(orderId: string, userId: string): Promise<OrderRecord | null> {
+    const { rows } = await this.pool.query('SELECT * FROM orders WHERE id = $1 AND user_id = $2', [orderId, userId]);
+    return rows[0] ? mapOrder(rows[0]) : null;
+  }
+
+  async updateOrderStatus(
+    orderId: string,
+    userId: string,
+    status: OrderStatus,
+    cancelledAt?: Date,
+  ): Promise<OrderRecord | null> {
+    const { rows } = await this.pool.query(
+      `UPDATE orders SET status = $3, cancelled_at = COALESCE($4, cancelled_at)
+       WHERE id = $1 AND user_id = $2 RETURNING *`,
+      [orderId, userId, status, cancelledAt ?? null],
+    );
+    return rows[0] ? mapOrder(rows[0]) : null;
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}

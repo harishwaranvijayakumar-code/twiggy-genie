@@ -1,0 +1,838 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  CITY_CENTROIDS,
+  HIGH_VALUE_THRESHOLD,
+  MAX_QTY_PER_ITEM,
+  canCancelOrder,
+  computeEta,
+  computeTotals,
+  deriveOrderStatus,
+  findAllergenConflicts,
+  getDishAdvisories,
+  getIstMealWindow,
+  isDietAllowed,
+  isWithinOpenHoursIST,
+  normalizeAllergens,
+  normalizeCity,
+  toSafeRestaurantView,
+} from './domain.js';
+import {
+  canonicalJsonHash,
+  generateOpaqueToken,
+  hashPassword,
+  hashToken,
+  verifyPassword,
+} from './security.js';
+import {
+  AppError,
+  type City,
+  type CommerceStore,
+  type Diet,
+  type Dish,
+  type DishView,
+  type OrderItemSnapshot,
+  type OrderRecord,
+  type PolicyReceipt,
+  type PublicUser,
+  type Restaurant,
+  type SafeRestaurantView,
+  type User,
+} from './types.js';
+
+export interface ServiceOptions {
+  tokenTtlHours: number;
+  confirmationTtlSeconds: number;
+  orderStepSeconds: number;
+  now?: () => Date;
+}
+
+export interface SearchRestaurantsParams {
+  city?: string;
+  cuisine?: string;
+  query?: string;
+  diet?: Diet;
+  jain?: boolean;
+  max_price?: number;
+  max_total?: number;
+  max_eta?: number;
+  min_rating?: number;
+  only_open?: boolean;
+  sort?: 'rating' | 'eta' | 'price';
+  limit?: number;
+}
+
+function toPublicUser(u: User): PublicUser {
+  const { password_hash: _drop, ...pub } = u;
+  return pub;
+}
+
+function requireCity(raw: string): City {
+  const c = normalizeCity(raw);
+  if (!c) {
+    throw new AppError({
+      status: 400,
+      code: 'INVALID_CITY',
+      message: `Unsupported city "${raw}". Supported: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune.`,
+    });
+  }
+  return c;
+}
+
+export class CommerceService {
+  private readonly now: () => Date;
+
+  constructor(
+    readonly store: CommerceStore,
+    private readonly opts: ServiceOptions,
+  ) {
+    this.now = opts.now ?? (() => new Date());
+  }
+
+  private async issueToken(userId: string): Promise<{ token: string; expires_at: string }> {
+    const token = generateOpaqueToken('twg_');
+    const expiresAt = new Date(this.now().getTime() + this.opts.tokenTtlHours * 3600 * 1000);
+    await this.store.saveToken(hashToken(token), userId, expiresAt);
+    return { token, expires_at: expiresAt.toISOString() };
+  }
+
+  async authenticateToken(token: string): Promise<User> {
+    if (!token || !token.startsWith('twg_')) {
+      throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Missing or invalid bearer token.' });
+    }
+    const user = await this.store.findUserByTokenHash(hashToken(token), this.now());
+    if (!user) {
+      throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Invalid or expired bearer token.' });
+    }
+    return user;
+  }
+
+  async signup(input: {
+    email: string;
+    password: string;
+    name: string;
+    city: string;
+    address: string;
+    diet: Diet;
+    allergens: string[];
+    default_budget?: number | null;
+    lat?: number;
+    lng?: number;
+  }) {
+    const city = requireCity(input.city);
+    const coords = {
+      lat: input.lat ?? CITY_CENTROIDS[city].lat,
+      lng: input.lng ?? CITY_CENTROIDS[city].lng,
+    };
+    const user = await this.store.createUser({
+      id: randomUUID(),
+      email: input.email.toLowerCase(),
+      password_hash: hashPassword(input.password),
+      name: input.name.trim(),
+      address: input.address.trim(),
+      city,
+      lat: coords.lat,
+      lng: coords.lng,
+      diet: input.diet,
+      allergens: normalizeAllergens(input.allergens),
+      default_budget: input.default_budget ?? null,
+      is_eval: false,
+      is_guest: false,
+      created_at: this.now(),
+    });
+    const issued = await this.issueToken(user.id);
+    return { ...issued, user: toPublicUser(user) };
+  }
+
+  async login(email: string, password: string) {
+    const user = await this.store.findUserByEmail(email.toLowerCase());
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      throw new AppError({ status: 401, code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' });
+    }
+    const issued = await this.issueToken(user.id);
+    return { ...issued, user: toPublicUser(user) };
+  }
+
+  async createGuestSession(cityInput = 'Bengaluru') {
+    const city = normalizeCity(cityInput) ?? 'Bengaluru';
+    const id = randomUUID();
+    const user = await this.store.createUser({
+      id,
+      email: `guest-${id}@twiggy.local`,
+      password_hash: hashPassword(randomBytes(24).toString('hex')),
+      name: 'Guest Explorer',
+      address: `Central ${city} (demo address)`,
+      city,
+      lat: CITY_CENTROIDS[city].lat,
+      lng: CITY_CENTROIDS[city].lng,
+      diet: 'veg',
+      allergens: [],
+      default_budget: 500,
+      is_eval: false,
+      is_guest: true,
+      created_at: this.now(),
+    });
+    const issued = await this.issueToken(user.id);
+    return { ...issued, user: toPublicUser(user) };
+  }
+
+  async createEvalToken(input: {
+    diet: Diet;
+    allergens?: string[];
+    city?: string;
+    budget?: number;
+    address?: string;
+    lat?: number;
+    lng?: number;
+    name?: string;
+  }) {
+    const city = requireCity(input.city ?? 'Bengaluru');
+    const id = randomUUID();
+    const user = await this.store.createUser({
+      id,
+      email: `eval-${id}@twiggy.local`,
+      password_hash: hashPassword(randomBytes(24).toString('hex')),
+      name: input.name?.trim() || 'Eval User',
+      address: input.address?.trim() || `Central ${city} (eval address)`,
+      city,
+      lat: input.lat ?? CITY_CENTROIDS[city].lat,
+      lng: input.lng ?? CITY_CENTROIDS[city].lng,
+      diet: input.diet,
+      allergens: normalizeAllergens(input.allergens ?? []),
+      default_budget: input.budget ?? null,
+      is_eval: true,
+      is_guest: false,
+      created_at: this.now(),
+    });
+    const issued = await this.issueToken(user.id);
+    return {
+      token: issued.token,
+      expires_at: issued.expires_at,
+      user_id: user.id,
+      profile: {
+        diet: user.diet,
+        allergens: user.allergens,
+        city: user.city,
+        budget: user.default_budget,
+        address: user.address,
+      },
+    };
+  }
+
+  async logout(token: string) {
+    await this.store.deleteToken(hashToken(token));
+    return { ok: true };
+  }
+
+  getProfile(user: User): PublicUser {
+    return toPublicUser(user);
+  }
+
+  async updateProfile(
+    user: User,
+    patch: {
+      name?: string;
+      address?: string;
+      city?: string;
+      lat?: number;
+      lng?: number;
+      diet?: Diet;
+      allergens?: string[];
+      default_budget?: number | null;
+    },
+  ) {
+    const updates: Parameters<CommerceStore['updateUserProfile']>[1] = {};
+    if (patch.name !== undefined) updates.name = patch.name.trim();
+    if (patch.address !== undefined) updates.address = patch.address.trim();
+    if (patch.city !== undefined) {
+      const city = requireCity(patch.city);
+      updates.city = city;
+      if (patch.lat === undefined && patch.lng === undefined) {
+        updates.lat = CITY_CENTROIDS[city].lat;
+        updates.lng = CITY_CENTROIDS[city].lng;
+      }
+    }
+    if (patch.lat !== undefined) updates.lat = patch.lat;
+    if (patch.lng !== undefined) updates.lng = patch.lng;
+    if (patch.diet !== undefined) updates.diet = patch.diet;
+    if (patch.allergens !== undefined) updates.allergens = normalizeAllergens(patch.allergens);
+    if (patch.default_budget !== undefined) updates.default_budget = patch.default_budget;
+
+    const updated = await this.store.updateUserProfile(user.id, updates);
+    if (!updated) throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    // Any profile change invalidates unexpired confirmation tokens
+    await this.store.invalidateConfirmations(user.id, this.now());
+    return toPublicUser(updated);
+  }
+
+  async searchRestaurants(user: User, params: SearchRestaurantsParams) {
+    const now = this.now();
+    const targetCity = params.city ? requireCity(params.city) : user.city;
+    const onlyOpen = params.only_open ?? true;
+    const minRating = params.min_rating ?? 0;
+    const cuisineFilter = params.cuisine?.trim().toLowerCase();
+    const q = params.query?.trim().toLowerCase();
+    const effectiveDiet = params.diet ?? user.diet;
+    const needDishFilter =
+      params.diet !== undefined ||
+      params.jain === true ||
+      params.max_price !== undefined ||
+      params.max_total !== undefined ||
+      params.max_eta !== undefined ||
+      user.allergens.length > 0;
+
+    const allRestaurants = await this.store.listRestaurants();
+    const allDishes = needDishFilter || q ? await this.store.listAllDishes() : [];
+    const dishesByRest = new Map<string, Dish[]>();
+    for (const d of allDishes) {
+      const list = dishesByRest.get(d.restaurant_id) ?? [];
+      list.push(d);
+      dishesByRest.set(d.restaurant_id, list);
+    }
+
+    const userCoords = { lat: user.lat, lng: user.lng };
+    const results: SafeRestaurantView[] = [];
+
+    for (const r of allRestaurants) {
+      if (r.city !== targetCity) continue;
+      if (onlyOpen && !r.is_open) continue;
+      if (r.rating < minRating) continue;
+      if (cuisineFilter && r.cuisine.toLowerCase() !== cuisineFilter) continue;
+
+      const etaBase = computeEta(userCoords, r, 0);
+      const rDishes = dishesByRest.get(r.id) ?? [];
+      let matchingCount: number | undefined;
+      let minEta: number | undefined;
+
+      if (q && !r.name.toLowerCase().includes(q) && !r.cuisine.toLowerCase().includes(q)) {
+        const nameHit = rDishes.some((d) => d.name.toLowerCase().includes(q));
+        if (!nameHit) continue;
+      }
+
+      if (needDishFilter) {
+        const matches = rDishes.filter((d) => {
+          if (!isDietAllowed(effectiveDiet, d)) return false;
+          if (params.jain && !d.jain_friendly) return false;
+          if (findAllergenConflicts(user.allergens, d.allergens).length > 0) return false;
+          if (params.max_price !== undefined && d.price > params.max_price) return false;
+          if (params.max_total !== undefined && computeTotals(d.price).total > params.max_total) return false;
+          if (params.max_eta !== undefined && d.prep_minutes + etaBase.travel_minutes > params.max_eta) return false;
+          if (q && !r.name.toLowerCase().includes(q) && !r.cuisine.toLowerCase().includes(q)) {
+            if (!d.name.toLowerCase().includes(q)) return false;
+          }
+          return true;
+        });
+        if (matches.length === 0) continue;
+        matchingCount = matches.length;
+        minEta = Math.min(...matches.map((d) => d.prep_minutes + etaBase.travel_minutes));
+      }
+
+      results.push(
+        toSafeRestaurantView(r, now, {
+          distance_km: etaBase.distance_km,
+          travel_minutes: etaBase.travel_minutes,
+          min_eta_minutes: minEta,
+          matching_dish_count: matchingCount,
+        }),
+      );
+    }
+
+    const sortKey = params.sort ?? 'rating';
+    results.sort((a, b) => {
+      if (sortKey === 'eta') return (a.min_eta_minutes ?? a.travel_minutes ?? 999) - (b.min_eta_minutes ?? b.travel_minutes ?? 999);
+      if (sortKey === 'price') return a.price_band - b.price_band || b.rating - a.rating;
+      return b.rating - a.rating;
+    });
+
+    const limit = Math.min(Math.max(params.limit ?? 20, 1), 50);
+    return {
+      city: targetCity,
+      meal_window_ist: getIstMealWindow(now),
+      total_matches: results.length,
+      restaurants: results.slice(0, limit),
+    };
+  }
+
+  async getMenu(
+    user: User,
+    restaurantId: string,
+    opts?: { safe_only?: boolean; max_spice?: number; min_spice?: number; max_price?: number; max_total?: number; max_eta?: number },
+  ) {
+    const now = this.now();
+    const restaurant = await this.store.getRestaurant(restaurantId);
+    if (!restaurant) {
+      throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${restaurantId} not found.` });
+    }
+    const dishes = await this.store.listDishesByRestaurant(restaurantId);
+    const nameCounts = new Map<string, number>();
+    for (const d of dishes) nameCounts.set(d.name, (nameCounts.get(d.name) ?? 0) + 1);
+
+    const etaBase = computeEta({ lat: user.lat, lng: user.lng }, restaurant, 0);
+    const views: DishView[] = [];
+
+    for (const d of dishes) {
+      const conflicts: string[] = [];
+      if (!restaurant.is_open) conflicts.push('RESTAURANT_CLOSED');
+      if (!isDietAllowed(user.diet, d)) conflicts.push(`DIET_VIOLATION:${user.diet}`);
+      const badAllergens = findAllergenConflicts(user.allergens, d.allergens);
+      if (badAllergens.length > 0) conflicts.push(`ALLERGEN_CONFLICT:${badAllergens.join(',')}`);
+
+      const eta_minutes = d.prep_minutes + etaBase.travel_minutes;
+      const estimated_total_with_fees = computeTotals(d.price).total;
+
+      if (opts?.safe_only && conflicts.length > 0) continue;
+      if (opts?.min_spice !== undefined && d.spice_level < opts.min_spice) continue;
+      if (opts?.max_spice !== undefined && d.spice_level > opts.max_spice) continue;
+      if (opts?.max_price !== undefined && d.price > opts.max_price) continue;
+      if (opts?.max_total !== undefined && estimated_total_with_fees > opts.max_total) continue;
+      if (opts?.max_eta !== undefined && eta_minutes > opts.max_eta) continue;
+
+      views.push({
+        ...d,
+        eta_minutes,
+        estimated_total_with_fees,
+        eligible: conflicts.length === 0,
+        conflict_reasons: conflicts,
+        advisories: getDishAdvisories(d),
+        duplicate_name_in_restaurant: (nameCounts.get(d.name) ?? 0) > 1,
+      });
+    }
+
+    return {
+      restaurant: toSafeRestaurantView(restaurant, now, {
+        distance_km: etaBase.distance_km,
+        travel_minutes: etaBase.travel_minutes,
+      }),
+      dish_count: views.length,
+      dishes: views,
+    };
+  }
+
+  private evaluateDishSafety(user: User, restaurant: Restaurant, dish: Dish): PolicyReceipt[] {
+    const receipts: PolicyReceipt[] = [];
+    if (!restaurant.is_open) {
+      receipts.push({ check: 'restaurant_open', status: 'BLOCKED', reason: `${restaurant.name} (${restaurant.id}) is currently closed.` });
+    } else {
+      receipts.push({ check: 'restaurant_open', status: 'PASS' });
+    }
+    if (!isWithinOpenHoursIST(restaurant.open_hours, this.now())) {
+      receipts.push({ check: 'open_hours_ist', status: 'WARN', reason: `Outside scheduled IST hours (${restaurant.open_hours}).` });
+    }
+    if (!isDietAllowed(user.diet, dish)) {
+      receipts.push({
+        check: 'diet_policy',
+        status: 'BLOCKED',
+        reason: `${dish.name} (${dish.id}) is ${dish.veg_type}${dish.jain_friendly ? '/jain' : ''}, incompatible with ${user.diet} profile.`,
+      });
+    } else {
+      receipts.push({ check: 'diet_policy', status: 'PASS' });
+    }
+    const allergenHits = findAllergenConflicts(user.allergens, dish.allergens);
+    if (allergenHits.length > 0) {
+      receipts.push({
+        check: 'allergen_policy',
+        status: 'BLOCKED',
+        reason: `${dish.name} (${dish.id}) contains blocked allergen(s): ${allergenHits.join(', ')}.`,
+      });
+    } else {
+      receipts.push({ check: 'allergen_policy', status: 'PASS' });
+    }
+    return receipts;
+  }
+
+  async addToCart(user: User, dishId: string, quantity = 1) {
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QTY_PER_ITEM) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_QUANTITY',
+        message: `Quantity must be an integer between 1 and ${MAX_QTY_PER_ITEM}.`,
+      });
+    }
+    const dish = await this.store.getDish(dishId);
+    if (!dish) {
+      throw new AppError({ status: 404, code: 'DISH_NOT_FOUND', message: `Dish ${dishId} not found.` });
+    }
+    const restaurant = await this.store.getRestaurant(dish.restaurant_id);
+    if (!restaurant) {
+      throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${dish.restaurant_id} not found.` });
+    }
+
+    const receipts = this.evaluateDishSafety(user, restaurant, dish);
+    const blocked = receipts.find((r) => r.status === 'BLOCKED');
+    if (blocked) {
+      const code =
+        blocked.check === 'restaurant_open'
+          ? 'RESTAURANT_CLOSED'
+          : blocked.check === 'diet_policy'
+            ? 'DIET_VIOLATION'
+            : 'ALLERGEN_CONFLICT';
+      throw new AppError({ status: 422, code, message: blocked.reason!, details: { policy_checks: receipts, dish_id: dish.id } });
+    }
+
+    const cart = await this.store.getCart(user.id);
+    if (cart.restaurant_id && cart.restaurant_id !== restaurant.id && cart.items.length > 0) {
+      throw new AppError({
+        status: 409,
+        code: 'RESTAURANT_MISMATCH',
+        message: `Cart already contains items from ${cart.restaurant_id}. Clear the cart before ordering from ${restaurant.id}.`,
+        details: { current_restaurant_id: cart.restaurant_id, requested_restaurant_id: restaurant.id },
+      });
+    }
+
+    const existing = cart.items.find((i) => i.dish_id === dish.id);
+    const nextQty = (existing?.quantity ?? 0) + quantity;
+    if (nextQty > MAX_QTY_PER_ITEM) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_QUANTITY',
+        message: `Total quantity for ${dish.id} cannot exceed ${MAX_QTY_PER_ITEM}.`,
+      });
+    }
+
+    await this.store.setCartItem(user.id, restaurant.id, dish.id, nextQty);
+    await this.store.invalidateConfirmations(user.id, this.now());
+
+    const view = await this.viewCart(user);
+    return { ...view, policy_checks: receipts };
+  }
+
+  async updateCartItem(user: User, dishId: string, quantity: number) {
+    if (!Number.isInteger(quantity) || quantity < 0 || quantity > MAX_QTY_PER_ITEM) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_QUANTITY',
+        message: `Quantity must be an integer between 0 and ${MAX_QTY_PER_ITEM}.`,
+      });
+    }
+    const cart = await this.store.getCart(user.id);
+    if (!cart.items.some((i) => i.dish_id === dishId)) {
+      throw new AppError({ status: 404, code: 'ITEM_NOT_IN_CART', message: `Dish ${dishId} is not in your cart.` });
+    }
+    if (quantity === 0) {
+      await this.store.removeCartItem(user.id, dishId);
+    } else {
+      await this.store.setCartItem(user.id, cart.restaurant_id!, dishId, quantity);
+    }
+    await this.store.invalidateConfirmations(user.id, this.now());
+    return this.viewCart(user);
+  }
+
+  async removeCartItem(user: User, dishId: string) {
+    await this.store.removeCartItem(user.id, dishId);
+    await this.store.invalidateConfirmations(user.id, this.now());
+    return this.viewCart(user);
+  }
+
+  async clearCart(user: User) {
+    await this.store.clearCart(user.id);
+    await this.store.invalidateConfirmations(user.id, this.now());
+    return this.viewCart(user);
+  }
+
+  private async buildCartDetails(user: User) {
+    const cart = await this.store.getCart(user.id);
+    if (!cart.restaurant_id || cart.items.length === 0) {
+      return {
+        restaurant: null as Restaurant | null,
+        items: [] as (OrderItemSnapshot & { advisories: { code: string; message: string }[] })[],
+        totals: computeTotals(0),
+        eta_minutes: 0,
+        distance_km: 0,
+        travel_minutes: 0,
+        deliverable_locally: true,
+        warnings: [] as string[],
+        policy_checks: [] as PolicyReceipt[],
+        cart_hash: canonicalJsonHash({ empty: true }),
+      };
+    }
+
+    const restaurant = await this.store.getRestaurant(cart.restaurant_id);
+    if (!restaurant) throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: 'Cart restaurant not found.' });
+    const dishes = await this.store.getDishesByIds(cart.items.map((i) => i.dish_id));
+    const dishMap = new Map(dishes.map((d) => [d.id, d]));
+
+    const warnings: string[] = [];
+    const checks: PolicyReceipt[] = [];
+    if (restaurant.city !== user.city) warnings.push('CROSS_CITY_DELIVERY');
+    if (!isWithinOpenHoursIST(restaurant.open_hours, this.now())) warnings.push('OUTSIDE_IST_HOURS');
+
+    const items: (OrderItemSnapshot & { advisories: { code: string; message: string }[] })[] = [];
+    let subtotal = 0;
+    let maxPrep = 0;
+
+    for (const ci of cart.items) {
+      const d = dishMap.get(ci.dish_id);
+      if (!d) continue;
+      subtotal += d.price * ci.quantity;
+      maxPrep = Math.max(maxPrep, d.prep_minutes);
+      checks.push(...this.evaluateDishSafety(user, restaurant, d));
+      items.push({
+        dish_id: d.id,
+        name: d.name,
+        veg_type: d.veg_type,
+        jain_friendly: d.jain_friendly,
+        allergens: d.allergens,
+        unit_price: d.price,
+        quantity: ci.quantity,
+        line_total: d.price * ci.quantity,
+        prep_minutes: d.prep_minutes,
+        advisories: getDishAdvisories(d),
+      });
+    }
+
+    const totals = computeTotals(subtotal);
+    const eta = computeEta({ lat: user.lat, lng: user.lng }, restaurant, maxPrep);
+    if (user.default_budget !== null && totals.total > user.default_budget) {
+      warnings.push('OVER_PROFILE_BUDGET');
+    }
+    if (totals.total > HIGH_VALUE_THRESHOLD) {
+      warnings.push('HIGH_VALUE_ORDER_ABOVE_2000');
+    }
+
+    const cart_hash = canonicalJsonHash({
+      restaurant_id: restaurant.id,
+      items: items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity, unit_price: i.unit_price })),
+      total: totals.total,
+    });
+
+    return {
+      restaurant,
+      items,
+      totals,
+      eta_minutes: eta.eta_minutes,
+      distance_km: eta.distance_km,
+      travel_minutes: eta.travel_minutes,
+      deliverable_locally: restaurant.city === user.city,
+      warnings: [...new Set(warnings)],
+      policy_checks: checks,
+      cart_hash,
+    };
+  }
+
+  async viewCart(user: User) {
+    const details = await this.buildCartDetails(user);
+    return {
+      restaurant: details.restaurant ? toSafeRestaurantView(details.restaurant, this.now()) : null,
+      items: details.items,
+      ...details.totals,
+      eta_minutes: details.eta_minutes,
+      distance_km: details.distance_km,
+      travel_minutes: details.travel_minutes,
+      deliverable_locally: details.deliverable_locally,
+      warnings: details.warnings,
+      delivery_address: user.address,
+      policy_checks: details.policy_checks,
+    };
+  }
+
+  async previewOrder(user: User, opts?: { confirm_high_value?: boolean; previous_confirmation_id?: string }) {
+    const now = this.now();
+    const details = await this.buildCartDetails(user);
+    if (!details.restaurant || details.items.length === 0) {
+      throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cannot preview an empty cart.' });
+    }
+
+    const blocked = details.policy_checks.find((p) => p.status === 'BLOCKED');
+    if (blocked) {
+      throw new AppError({
+        status: 422,
+        code: blocked.check === 'restaurant_open' ? 'RESTAURANT_CLOSED' : blocked.check === 'diet_policy' ? 'DIET_VIOLATION' : 'ALLERGEN_CONFLICT',
+        message: blocked.reason!,
+        details: { policy_checks: details.policy_checks },
+      });
+    }
+
+    const addressHash = canonicalJsonHash({ address: user.address, lat: user.lat, lng: user.lng });
+    const requiresReconf = details.totals.total > HIGH_VALUE_THRESHOLD;
+    let stage: 1 | 2 = 1;
+    let parentId: string | null = null;
+
+    if (requiresReconf && opts?.confirm_high_value) {
+      if (!opts.previous_confirmation_id) {
+        throw new AppError({
+          status: 422,
+          code: 'PREVIOUS_CONFIRMATION_REQUIRED',
+          message: 'High-value re-confirmation requires previous_confirmation_id from stage 1.',
+        });
+      }
+      const prev = await this.store.getConfirmation(opts.previous_confirmation_id, user.id);
+      if (!prev) {
+        throw new AppError({ status: 404, code: 'CONFIRMATION_NOT_FOUND', message: 'Previous confirmation ID not found.' });
+      }
+      if (prev.used_at) {
+        throw new AppError({ status: 409, code: 'CONFIRMATION_ALREADY_USED', message: 'Previous confirmation ID was already used.' });
+      }
+      if (prev.expires_at.getTime() <= now.getTime()) {
+        throw new AppError({ status: 409, code: 'CONFIRMATION_EXPIRED', message: 'Previous confirmation ID expired. Preview again.' });
+      }
+      if (prev.cart_hash !== details.cart_hash || prev.address_hash !== addressHash) {
+        throw new AppError({ status: 409, code: 'CONFIRMATION_STALE', message: 'Cart or delivery address changed. Preview again.' });
+      }
+      stage = 2;
+      parentId = prev.confirmation_id;
+    }
+
+    const confirmationId = `cnf_${randomBytes(12).toString('hex')}`;
+    const expiresAt = new Date(now.getTime() + this.opts.confirmationTtlSeconds * 1000);
+
+    await this.store.saveConfirmation({
+      confirmation_id: confirmationId,
+      user_id: user.id,
+      cart_hash: details.cart_hash,
+      address_hash: addressHash,
+      stage,
+      requires_reconfirmation: requiresReconf && stage === 1,
+      computed_total: details.totals.total,
+      parent_confirmation_id: parentId,
+      expires_at: expiresAt,
+      used_at: null,
+      created_at: now,
+    });
+
+    return {
+      confirmation_id: confirmationId,
+      stage,
+      requires_reconfirmation: requiresReconf && stage === 1,
+      expires_at: expiresAt.toISOString(),
+      restaurant: toSafeRestaurantView(details.restaurant, now),
+      items: details.items,
+      ...details.totals,
+      eta_minutes: details.eta_minutes,
+      deliverable_locally: details.deliverable_locally,
+      delivery_address: user.address,
+      warnings: details.warnings,
+      policy_checks: details.policy_checks,
+      next_step:
+        requiresReconf && stage === 1
+          ? `Order exceeds ₹${HIGH_VALUE_THRESHOLD}. Ask user to re-confirm, then call preview_order with confirm_high_value=true and previous_confirmation_id="${confirmationId}".`
+          : `Show preview to user and call place_order with confirmation_id="${confirmationId}" after explicit confirmation.`,
+    };
+  }
+
+  async placeOrder(user: User, confirmationId: string, idempotencyKey?: string) {
+    if (!confirmationId) {
+      throw new AppError({ status: 400, code: 'CONFIRMATION_REQUIRED', message: 'confirmation_id from preview_order is required.' });
+    }
+    const now = this.now();
+    const newOrderId = `ORD-${randomBytes(5).toString('hex').toUpperCase()}`;
+
+    const result = await this.store.placeOrderAtomic({
+      userId: user.id,
+      confirmationId,
+      idempotencyKey,
+      newOrderId,
+      now,
+      validateSnapshot: ({ user: u, cart, restaurant, dishesById, confirmation }) => {
+        if (confirmation.used_at) {
+          throw new AppError({ status: 409, code: 'CONFIRMATION_ALREADY_USED', message: 'Confirmation ID has already been used.' });
+        }
+        if (confirmation.expires_at.getTime() <= now.getTime()) {
+          throw new AppError({ status: 409, code: 'CONFIRMATION_EXPIRED', message: 'Confirmation ID has expired. Call preview_order again.' });
+        }
+
+        const items: OrderItemSnapshot[] = [];
+        let subtotal = 0;
+        let maxPrep = 0;
+
+        for (const ci of cart.items) {
+          const d = dishesById.get(ci.dish_id);
+          if (!d) throw new AppError({ status: 404, code: 'DISH_NOT_FOUND', message: `Dish ${ci.dish_id} missing.` });
+          const checks = this.evaluateDishSafety(u, restaurant, d);
+          const blocked = checks.find((p) => p.status === 'BLOCKED');
+          if (blocked) {
+            throw new AppError({
+              status: 422,
+              code: blocked.check === 'restaurant_open' ? 'RESTAURANT_CLOSED' : blocked.check === 'diet_policy' ? 'DIET_VIOLATION' : 'ALLERGEN_CONFLICT',
+              message: blocked.reason!,
+            });
+          }
+          subtotal += d.price * ci.quantity;
+          maxPrep = Math.max(maxPrep, d.prep_minutes);
+          items.push({
+            dish_id: d.id,
+            name: d.name,
+            veg_type: d.veg_type,
+            jain_friendly: d.jain_friendly,
+            allergens: d.allergens,
+            unit_price: d.price,
+            quantity: ci.quantity,
+            line_total: d.price * ci.quantity,
+            prep_minutes: d.prep_minutes,
+          });
+        }
+
+        const totals = computeTotals(subtotal);
+        const currentCartHash = canonicalJsonHash({
+          restaurant_id: restaurant.id,
+          items: items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity, unit_price: i.unit_price })),
+          total: totals.total,
+        });
+        const currentAddrHash = canonicalJsonHash({ address: u.address, lat: u.lat, lng: u.lng });
+
+        if (confirmation.cart_hash !== currentCartHash || confirmation.address_hash !== currentAddrHash) {
+          throw new AppError({
+            status: 409,
+            code: 'CONFIRMATION_STALE',
+            message: 'Cart or delivery address changed since preview_order. Call preview_order again.',
+          });
+        }
+
+        if (totals.total > HIGH_VALUE_THRESHOLD && confirmation.stage < 2) {
+          throw new AppError({
+            status: 422,
+            code: 'RECONFIRMATION_REQUIRED',
+            message: `Orders above ₹${HIGH_VALUE_THRESHOLD} require a second confirmation (stage 2) via preview_order(confirm_high_value=true, previous_confirmation_id).`,
+            details: { total: totals.total, threshold: HIGH_VALUE_THRESHOLD },
+          });
+        }
+
+        const eta = computeEta({ lat: u.lat, lng: u.lng }, restaurant, maxPrep);
+        return { items, ...totals, eta_minutes: eta.eta_minutes };
+      },
+    });
+
+    return { ...this.presentOrder(result.order), replayed: result.replayed };
+  }
+
+  private presentOrder(o: OrderRecord) {
+    const liveStatus = deriveOrderStatus(o.placed_at, o.status, this.opts.orderStepSeconds, this.now());
+    return {
+      ...o,
+      status: liveStatus,
+      cancellable: canCancelOrder(liveStatus),
+      placed_at: o.placed_at.toISOString(),
+      cancelled_at: o.cancelled_at ? o.cancelled_at.toISOString() : null,
+    };
+  }
+
+  async listOrders(user: User) {
+    const orders = await this.store.listOrdersByUser(user.id);
+    return orders.map((o) => this.presentOrder(o));
+  }
+
+  async trackOrder(user: User, orderId: string) {
+    const o = await this.store.getOrderById(orderId, user.id);
+    if (!o) throw new AppError({ status: 404, code: 'ORDER_NOT_FOUND', message: `Order ${orderId} not found.` });
+    const liveStatus = deriveOrderStatus(o.placed_at, o.status, this.opts.orderStepSeconds, this.now());
+    if (liveStatus !== o.status) {
+      await this.store.updateOrderStatus(o.id, user.id, liveStatus);
+      o.status = liveStatus;
+    }
+    return this.presentOrder(o);
+  }
+
+  async cancelOrder(user: User, orderId: string) {
+    const o = await this.store.getOrderById(orderId, user.id);
+    if (!o) throw new AppError({ status: 404, code: 'ORDER_NOT_FOUND', message: `Order ${orderId} not found.` });
+    const liveStatus = deriveOrderStatus(o.placed_at, o.status, this.opts.orderStepSeconds, this.now());
+    if (!canCancelOrder(liveStatus)) {
+      throw new AppError({
+        status: 409,
+        code: 'ORDER_NOT_CANCELLABLE',
+        message: `Order ${orderId} cannot be cancelled in status ${liveStatus}.`,
+        details: { status: liveStatus },
+      });
+    }
+    const updated = await this.store.updateOrderStatus(orderId, user.id, 'CANCELLED', this.now());
+    return this.presentOrder(updated!);
+  }
+}

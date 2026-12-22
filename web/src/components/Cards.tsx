@@ -47,7 +47,7 @@ export function RestaurantEditorialCard({
         <strong style={{ fontSize: '1.24rem', textTransform: 'uppercase', letterSpacing: '0.02em' }}>
           {restaurant.name}
         </strong>
-        <span className="tag-mono">{restaurant.id}</span>
+        <span className="tag-mono judge-only">{restaurant.id}</span>
       </div>
 
       <div style={{ aspectRatio: '16 / 9', border: '1px solid var(--rule)', overflow: 'hidden' }}>
@@ -114,7 +114,7 @@ export function MenuEditorialCard({
         <div>
           <div className="flex-wrap">
             <strong style={{ fontSize: '1.24rem', textTransform: 'uppercase' }}>{rest.name}</strong>
-            <span className="tag-mono">{rest.id}</span>
+            <span className="tag-mono judge-only">{rest.id}</span>
             {rest.injection_detected && <span className="tag-mono red">QUARANTINED</span>}
           </div>
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '1.04rem', color: 'var(--ink-soft)', marginTop: 3 }}>

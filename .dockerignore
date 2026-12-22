@@ -1,11 +1,6 @@
-# .dockerignore
 node_modules
 dist
+web/node_modules
+web/dist
+public
 .env
-.env.local
-.git
-tests
-evals
-docs
-web
-*.log

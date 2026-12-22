@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LogOut, Play, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
@@ -9,6 +9,16 @@ import {
   type ProfileData,
   api,
 } from '../lib/api';
+
+function useDialog(open: boolean) {
+  const dialogRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (open) dialogRef.current?.focus();
+  }, [open]);
+
+  return dialogRef;
+}
 
 const PRESETS: Array<{ label: string; desc: string; body: { diet: ProfileData['diet']; allergens: string[]; city: string; budget: number; name: string } }> = [
   { label: 'Veg · Peanut-free', desc: 'Bengaluru · ₹500', body: { diet: 'veg', allergens: ['peanut'], city: 'Bengaluru', budget: 500, name: 'Eval Veg' } },
@@ -26,6 +36,7 @@ export function AdversarialDrawer({
   open: boolean;
   onClose: () => void;
 }) {
+  const dialogRef = useDialog(open);
   const [scenarios, setScenarios] = useState<AdversarialScenario[]>([]);
   const [results, setResults] = useState<Record<string, AdversarialResult>>({});
   const [running, setRunning] = useState<string | null>(null);
@@ -58,13 +69,13 @@ export function AdversarialDrawer({
 
   return (
     <div className="ed-overlay" onClick={onClose}>
-      <aside className="ed-drawer" onClick={(e) => e.stopPropagation()}>
+      <aside ref={dialogRef} role="dialog" aria-modal="true" aria-label="Safety and adversarial lab" tabIndex={-1} className="ed-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="ed-drawer-head">
           <div className="flex-wrap">
             <ShieldAlert size={16} color="#dc1c24" />
             <h3>Safety & Adversarial Lab</h3>
           </div>
-          <button type="button" className="pill-outline pill-sm" onClick={onClose}><X size={13} /></button>
+          <button type="button" className="pill-outline pill-sm" onClick={onClose} aria-label="Close"><X size={13} /></button>
         </div>
         <div className="ed-drawer-body">
           <div style={{ fontSize: '1.05rem', color: 'var(--ink-soft)', lineHeight: 1.45 }}>
@@ -139,6 +150,7 @@ export function AccountDrawer({
   onSaved: (p: ProfileData) => void;
   onLogout: () => void;
 }) {
+  const dialogRef = useDialog(open);
   const [tab, setTab] = useState<'profile' | 'auth'>(profile ? 'profile' : 'auth');
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [busy, setBusy] = useState(false);
@@ -208,10 +220,10 @@ export function AccountDrawer({
 
   return (
     <div className="ed-overlay" onClick={onClose}>
-      <aside className="ed-drawer" onClick={(e) => e.stopPropagation()}>
+      <aside ref={dialogRef} role="dialog" aria-modal="true" aria-label="Profile and presets" tabIndex={-1} className="ed-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="ed-drawer-head">
           <h3>Profile & Eval Presets</h3>
-          <button type="button" className="pill-outline pill-sm" onClick={onClose}><X size={13} /></button>
+          <button type="button" className="pill-outline pill-sm" onClick={onClose} aria-label="Close"><X size={13} /></button>
         </div>
         <div className="ed-drawer-body">
           <div className="flex-wrap">

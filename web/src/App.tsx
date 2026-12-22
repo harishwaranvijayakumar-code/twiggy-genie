@@ -1,3 +1,4 @@
+import { Moon, Sun } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
@@ -583,6 +584,17 @@ export default function App() {
     document.body.classList.toggle('mode-user', !judgeMode);
   }, [judgeMode]);
 
+  const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#1a1411' : '#fcf0e8');
+  }, [dark]);
+
+  // Each view starts at the top
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [view]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -842,7 +854,7 @@ export default function App() {
           </button>
 
           <div className="ed-nav-right">
-            <div className="view-mode-toggle hide-sm" role="group" aria-label="Display mode">
+            <div className="view-mode-toggle" role="group" aria-label="Display mode">
               <button
                 type="button"
                 className={!judgeMode ? 'active' : ''}
@@ -860,6 +872,17 @@ export default function App() {
                 Judge
               </button>
             </div>
+            <button
+              type="button"
+              className="ed-icon-btn"
+              aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+              onClick={() => {
+                localStorage.setItem('twg_theme', dark ? 'light' : 'dark');
+                setDark(!dark);
+              }}
+            >
+              {dark ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
             <button
               type="button"
               className="ed-icon-btn hide-sm"

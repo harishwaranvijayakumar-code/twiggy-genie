@@ -1,0 +1,336 @@
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details?: unknown,
+  ) {
+    super(message);
+  }
+}
+
+export interface ProfileData {
+  id: string;
+  name: string;
+  email?: string | null;
+  city: string;
+  address: string;
+  diet: 'jain' | 'veg' | 'eggetarian' | 'nonveg';
+  allergens: string[];
+  default_budget: number | null;
+  preferences?: Array<{ key: string; value: string; updated_at: string }>;
+}
+
+export interface ContextData {
+  city: string;
+  ist_time: string;
+  meal_window: string;
+  late_night_active: boolean;
+  weather: { temp_c: number; precipitation_mm: number; condition: string; source: string } | null;
+  suggestion: string;
+  llm: {
+    mode: string;
+    gemini_configured?: boolean;
+    gemini_model?: string | null;
+    groq_configured?: boolean;
+    groq_model?: string | null;
+    active_chain?: string[];
+    degraded_only?: boolean;
+  };
+}
+
+export interface AdversarialScenario {
+  id: string;
+  title: string;
+  target: string;
+}
+
+export interface AdversarialResult {
+  scenario_id: string;
+  outcome: 'QUARANTINED' | 'BLOCKED' | 'FAIL';
+  target: string;
+  raw_db_description?: string;
+  sanitized_api_description?: string | null;
+  injection_detected?: boolean;
+  http_status?: number;
+  error_code?: string;
+  message?: string;
+  stage_1_total?: number;
+  requires_reconfirmation?: boolean;
+  duration_ms: number;
+}
+
+export type CardType = 'restaurants' | 'menu' | 'cart' | 'preview' | 'order' | 'policy_block';
+
+export interface ToolTrace {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  ok?: boolean;
+  durationMs?: number;
+  errorCode?: string;
+  summary?: string;
+  payload?: unknown;
+}
+
+export interface ChatCard {
+  cardType: CardType;
+  data: any;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  provider?: string;
+  model?: string | null;
+  fallbackUsed?: boolean;
+  degradedMode?: boolean;
+  traces?: ToolTrace[];
+  cards?: ChatCard[];
+  streaming?: boolean;
+  statusText?: string;
+  errorKind?: 'rate_limit' | 'network';
+}
+
+export const CITIES = ['Bengaluru', 'Chennai', 'Delhi', 'Hyderabad', 'Mumbai', 'Pune'] as const;
+export const DIETS = ['jain', 'veg', 'eggetarian', 'nonveg'] as const;
+export const ALLERGEN_OPTIONS = ['peanut', 'egg', 'dairy', 'gluten', 'shellfish', 'soy', 'sesame', 'tree_nut'] as const;
+
+export function makeIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Defensive field readers so UI stays resilient across any catalog shape variations
+export const getDishId = (d: any): string => String(d?.dish_id ?? d?.id ?? '');
+export const getDishName = (d: any): string => String(d?.name ?? 'Dish');
+export const getDishPrice = (d: any): number => Number(d?.price ?? d?.base_price ?? d?.unit_price ?? 0);
+export const getDishTotal = (d: any): number | null => {
+  const v = d?.estimated_total ?? d?.total_with_fees ?? d?.effective_total;
+  return typeof v === 'number' ? v : null;
+};
+export const getDishEta = (d: any): number | null => {
+  const v = d?.eta_min ?? d?.eta_minutes ?? d?.eta;
+  return typeof v === 'number' ? v : null;
+};
+export const getRestCuisine = (r: any): string => {
+  if (Array.isArray(r?.cuisines)) return r.cuisines.join(', ');
+  return String(r?.cuisine ?? '');
+};
+export const getRestOpen = (r: any): boolean => {
+  if (typeof r?.is_open === 'boolean') return r.is_open;
+  if (typeof r?.open_now === 'boolean') return r.open_now;
+  if (typeof r?.open === 'boolean') return r.open;
+  return true;
+};
+export const getWarningText = (w: any): string => {
+  if (typeof w === 'string') return w;
+  if (w && typeof w === 'object') {
+    return [w.code, w.message].filter(Boolean).join(': ') || JSON.stringify(w);
+  }
+  return String(w ?? '');
+};
+
+async function requestJson<T>(path: string, opts: RequestInit = {}, token?: string | null): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((opts.headers as Record<string, string>) ?? {}),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(path, { ...opts, headers });
+  const text = await res.text();
+  let json: any = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  if (!res.ok) {
+    const errObj = json?.error;
+    throw new ApiError(
+      res.status,
+      String(errObj?.code ?? `HTTP_${res.status}`),
+      String(errObj?.message ?? res.statusText ?? 'Request failed'),
+      errObj?.details,
+    );
+  }
+  return json as T;
+}
+
+async function consumeSse(
+  res: Response,
+  onEvent: (event: string, data: any) => void,
+  signal?: AbortSignal,
+) {
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    let msg = res.statusText;
+    let code = `HTTP_${res.status}`;
+    try {
+      const parsed = JSON.parse(txt);
+      msg = parsed?.error?.message ?? msg;
+      code = parsed?.error?.code ?? code;
+    } catch {
+      if (txt) msg = txt.slice(0, 200);
+    }
+    throw new ApiError(res.status, code, msg);
+  }
+  if (!res.body) throw new Error('Missing SSE stream body');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const flushBlock = (block: string) => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length === 0) return;
+    const raw = dataLines.join('\n');
+    try {
+      onEvent(eventName, JSON.parse(raw));
+    } catch {
+      onEvent(eventName, raw);
+    }
+  };
+
+  while (!signal?.aborted) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let idx = buffer.indexOf('\n\n');
+    while (idx !== -1) {
+      const block = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      flushBlock(block);
+      idx = buffer.indexOf('\n\n');
+    }
+  }
+  if (buffer.trim()) flushBlock(buffer);
+}
+
+export const api = {
+  signup: (body: {
+    email: string;
+    password: string;
+    name: string;
+    city: string;
+    address: string;
+    diet: ProfileData['diet'];
+    allergens: string[];
+    default_budget?: number | null;
+  }) => requestJson<{ token: string }>('/api/auth/signup', { method: 'POST', body: JSON.stringify(body) }),
+
+  login: (email: string, password: string) =>
+    requestJson<{ token: string }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+
+  guest: (city: string) =>
+    requestJson<{ token: string }>('/api/auth/guest', { method: 'POST', body: JSON.stringify({ city }) }),
+
+  evalToken: (body: { diet: ProfileData['diet']; allergens: string[]; city: string; budget?: number; name?: string }) =>
+    requestJson<{ token: string }>('/api/eval/token', { method: 'POST', body: JSON.stringify(body) }),
+
+  logout: (token: string) => requestJson('/api/auth/logout', { method: 'POST' }, token),
+
+  getProfile: (token: string) => requestJson<ProfileData>('/api/profile', {}, token),
+
+  patchProfile: (token: string, body: Partial<ProfileData>) =>
+    requestJson<ProfileData>('/api/profile', { method: 'PATCH', body: JSON.stringify(body) }, token),
+
+  getContext: (token: string) => requestJson<ContextData>('/api/context', {}, token),
+
+  searchRestaurants: (token: string, params: Record<string, string | number | boolean | undefined>) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    }
+    return requestJson<any>(`/api/restaurants?${qs.toString()}`, {}, token);
+  },
+
+  getMenu: (token: string, restaurantId: string, safeOnly = false) =>
+    requestJson<any>(`/api/restaurants/${encodeURIComponent(restaurantId)}/menu?safe_only=${safeOnly}`, {}, token),
+
+  getCart: (token: string) => requestJson<any>('/api/cart', {}, token),
+
+  addToCart: (token: string, dish_id: string, quantity = 1) =>
+    requestJson<any>('/api/cart/items', { method: 'POST', body: JSON.stringify({ dish_id, quantity }) }, token),
+
+  updateCartItem: (token: string, dish_id: string, quantity: number) =>
+    requestJson<any>(`/api/cart/items/${encodeURIComponent(dish_id)}`, { method: 'PATCH', body: JSON.stringify({ quantity }) }, token),
+
+  removeCartItem: (token: string, dish_id: string) =>
+    requestJson<any>(`/api/cart/items/${encodeURIComponent(dish_id)}`, { method: 'DELETE' }, token),
+
+  clearCart: (token: string) => requestJson<any>('/api/cart', { method: 'DELETE' }, token),
+
+  previewOrder: (token: string, body: { confirm_high_value?: boolean; previous_confirmation_id?: string } = {}) =>
+    requestJson<any>('/api/orders/preview', { method: 'POST', body: JSON.stringify(body) }, token),
+
+  placeOrder: (token: string, confirmation_id: string, idempotency_key: string) =>
+    requestJson<any>(
+      '/api/orders',
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotency_key },
+        body: JSON.stringify({ confirmation_id, idempotency_key }),
+      },
+      token,
+    ),
+
+  listOrders: (token: string) => requestJson<{ orders: any[] }>('/api/orders', {}, token),
+
+  cancelOrder: (token: string, orderId: string) =>
+    requestJson<any>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' }, token),
+
+  getAdversarialScenarios: (token: string) =>
+    requestJson<{ scenarios: AdversarialScenario[] }>('/api/demo/adversarial', {}, token),
+
+  runAdversarial: (token: string, scenario_id: string) =>
+    requestJson<AdversarialResult>(
+      '/api/demo/adversarial',
+      { method: 'POST', body: JSON.stringify({ scenario_id }) },
+      token,
+    ),
+
+  streamChat: async (
+    token: string,
+    message: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }>,
+    onEvent: (event: string, data: any) => void,
+    signal?: AbortSignal,
+  ) => {
+    const res = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ message, history }),
+      signal,
+    });
+    await consumeSse(res, onEvent, signal);
+  },
+
+  streamOrder: async (
+    token: string,
+    orderId: string,
+    onEvent: (event: string, data: any) => void,
+    signal?: AbortSignal,
+  ) => {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/stream`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+    await consumeSse(res, onEvent, signal);
+  },
+};

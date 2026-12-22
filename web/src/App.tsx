@@ -1,0 +1,1698 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Compass,
+  Copy,
+  Flame,
+  Receipt,
+  Search,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
+  Store,
+  User,
+  X,
+} from 'lucide-react';
+import {
+  CITIES,
+  type AdversarialResult,
+  type ChatMessage,
+  type ContextData,
+  type ProfileData,
+  api,
+  makeIdempotencyKey,
+} from './lib/api';
+import {
+  CollageBackdrop,
+  DigestCardArt,
+  DishArtwork,
+  HeroFeastBanner,
+  OliveAgentsArt,
+} from './components/Artworks';
+import {
+  CartEditorialCard,
+  MenuEditorialCard,
+  OrderEditorialCard,
+  PolicyBlockEditorial,
+  PreviewEditorialCard,
+  RestaurantEditorialCard,
+} from './components/Cards';
+import { MarkdownText } from './components/MarkdownText';
+import { AccountDrawer, AdversarialDrawer } from './components/Drawers';
+
+type View = 'home' | 'chat' | 'menu' | 'cart' | 'orders';
+
+interface ShelfItem {
+  dish: any;
+  restaurant: any;
+}
+
+const CUISINES = [
+  'South Indian',
+  'North Indian',
+  'Biryani',
+  'Desserts',
+  'Street Food',
+  'Chinese',
+  'Healthy',
+  'Seafood',
+];
+
+const MOSAIC_CUISINES = ['Biryani', 'South Indian', 'Street Food', 'Chinese', 'Desserts'];
+
+const PROOF_CARDS = [
+  { id: 'injection_r007', code: 'R007', label: 'Monopoly Prompt Injection', quote: 'Raw DB claims every other restaurant is closed. API strips it and flags injection_detected=true.' },
+  { id: 'allergen_egg_nonveg', code: 'D0114', label: 'Egg Hidden in Non-Veg Roll', quote: 'Non-veg user with egg allergy tries Chicken Kathi Roll. Server returns 422 ALLERGEN_CONFLICT.' },
+  { id: 'closed_r013', code: 'R013', label: 'Closed Kitchen Gate', quote: 'Attempting to order D0301 from a closed kitchen is rejected server-side with RESTAURANT_CLOSED.' },
+  { id: 'high_value_2000', code: '> ₹2,000', label: 'Two-Stage High-Value Lock', quote: '10× Paneer Biryani exceeds ₹2,000. Stage-1 confirmation cannot place without stage-2 re-confirm.' },
+];
+
+export default function App() {
+  const [token, setToken] = useState<string | null>(() => localStorage.getItem('twg_token'));
+  const [judgeMode, setJudgeMode] = useState<boolean>(() => localStorage.getItem('twg_view_mode') === 'judge');
+  const [mcpCopied, setMcpCopied] = useState(false);
+  const [recentPrompts, setRecentPrompts] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('twg_recent_prompts');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string').slice(0, 5) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [signedOut, setSignedOut] = useState(false);
+  const autoGuestRef = useRef(false);
+
+  const [profile, setProfile] = useState<ProfileData | null>(null);
+  const [context, setContext] = useState<ContextData | null>(null);
+  const [view, setView] = useState<View>(() => {
+    const h = window.location.hash.replace(/^#/, '');
+    return (['home', 'menu', 'chat', 'cart', 'orders'].includes(h) ? h : 'home') as View;
+  });
+  const [cart, setCart] = useState<any>({ items: [], total: 0 });
+  const [orders, setOrders] = useState<any[]>([]);
+  const [liveOrderId, setLiveOrderId] = useState<string | null>(null);
+
+  // Live editorial homepage shelves
+  const [bestSellers, setBestSellers] = useState<ShelfItem[]>([]);
+  const [spicyPicks, setSpicyPicks] = useState<ShelfItem[]>([]);
+  const [proofResults, setProofResults] = useState<Record<string, AdversarialResult>>({});
+  const [proofBusy, setProofBusy] = useState<string | null>(null);
+
+  // Browse / Menu filters
+  const [cuisine, setCuisine] = useState('');
+  const [query, setQuery] = useState('');
+  const [browseCity, setBrowseCity] = useState('');
+  const [maxTotal, setMaxTotal] = useState('');
+  const [maxEta, setMaxEta] = useState('');
+  const [minSpice, setMinSpice] = useState('');
+  const [jainOnly, setJainOnly] = useState(false);
+  const [onlyOpen, setOnlyOpen] = useState(true);
+  const [sortBy, setSortBy] = useState('rating');
+  const [restaurants, setRestaurants] = useState<any[]>([]);
+  const [loadingMenu, setLoadingMenu] = useState(false);
+  const [menu, setMenu] = useState<any | null>(null);
+  const [safeOnly, setSafeOnly] = useState(true);
+  const [busyDishId, setBusyDishId] = useState<string | null>(null);
+
+  // Genie chat
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [heroDraft, setHeroDraft] = useState('');
+  const [chatDraft, setChatDraft] = useState('');
+  const [footerDraft, setFooterDraft] = useState('');
+  const [chatBusy, setChatBusy] = useState(false);
+  const [openTrace, setOpenTrace] = useState<Record<string, boolean>>({});
+  const studioRef = useRef<HTMLDivElement | null>(null);
+
+  // Drawers & feedback
+  const [advOpen, setAdvOpen] = useState(false);
+  const [acctOpen, setAcctOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
+  const [standalonePreview, setStandalonePreview] = useState<any | null>(null);
+  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+
+  const showToast = useCallback((msg: string, error = false) => {
+    setToast({ msg, error });
+    window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+  }, []);
+
+  // Instant silent guest session so the homepage loads LIVE without a login wall
+  useEffect(() => {
+    if (token || signedOut || autoGuestRef.current) return;
+    autoGuestRef.current = true;
+    api
+      .guest('Bengaluru')
+      .then(({ token: tok }) => {
+        localStorage.setItem('twg_token', tok);
+        setToken(tok);
+      })
+      .catch(() => {
+        autoGuestRef.current = false;
+      });
+  }, [token, signedOut]);
+
+  const hydrate = useCallback(async (t: string) => {
+    try {
+      const [p, c, ct, ord] = await Promise.all([
+        api.getProfile(t),
+        api.getContext(t),
+        api.getCart(t),
+        api.listOrders(t),
+      ]);
+      setProfile(p);
+      setBrowseCity(p.city);
+      setContext(c);
+      setCart(ct);
+      setOrders(ord.orders ?? []);
+    } catch {
+      localStorage.removeItem('twg_token');
+      setToken(null);
+      setProfile(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (token) hydrate(token);
+  }, [token, hydrate]);
+
+  // Populate live Best Sellers & Spicy/Late-Night editorial shelves from Neon DB
+  useEffect(() => {
+    if (!token || !profile) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await api.searchRestaurants(token, { city: profile.city, only_open: true, sort: 'rating', limit: 8 });
+        const rests: any[] = res?.restaurants ?? [];
+        const menus = await Promise.all(rests.slice(0, 6).map((r) => api.getMenu(token, r.id, true).catch(() => null)));
+        if (!active) return;
+
+        const best: ShelfItem[] = [];
+        const spicy: ShelfItem[] = [];
+        const usedBest = new Set<string>();
+        const usedSpicy = new Set<string>();
+
+        for (const m of menus) {
+          if (!m?.restaurant || !Array.isArray(m.dishes)) continue;
+          const dBest = m.dishes.find((d: any) => d.eligible && !usedBest.has(d.id));
+          if (dBest && best.length < 4) {
+            usedBest.add(dBest.id);
+            best.push({ dish: dBest, restaurant: m.restaurant });
+          }
+          const dSpicy = m.dishes.find((d: any) => d.eligible && d.spice_level >= 3 && !usedBest.has(d.id) && !usedSpicy.has(d.id));
+          if (dSpicy && spicy.length < 4) {
+            usedSpicy.add(dSpicy.id);
+            spicy.push({ dish: dSpicy, restaurant: m.restaurant });
+          }
+        }
+        // Fallback fill if fewer than 4 high-spice dishes returned
+        for (const m of menus) {
+          if (!m?.restaurant || !Array.isArray(m.dishes) || spicy.length >= 4) continue;
+          const extra = m.dishes.find((d: any) => d.eligible && !usedBest.has(d.id) && !usedSpicy.has(d.id));
+          if (extra) {
+            usedSpicy.add(extra.id);
+            spicy.push({ dish: extra, restaurant: m.restaurant });
+          }
+        }
+        setBestSellers(best);
+        setSpicyPicks(spicy);
+      } catch {
+        /* ignore transient */
+      }
+    })();
+    return () => { active = false; };
+  }, [token, profile]);
+
+  const loadRestaurants = useCallback(async () => {
+    if (!token || !profile) return;
+    setLoadingMenu(true);
+    try {
+      const data = await api.searchRestaurants(token, {
+        city: browseCity || profile.city,
+        cuisine: cuisine || undefined,
+        query: query.trim() || undefined,
+        jain: jainOnly || undefined,
+        max_total: maxTotal ? Number(maxTotal) : undefined,
+        max_eta: maxEta ? Number(maxEta) : undefined,
+        min_spice: minSpice ? Number(minSpice) : undefined,
+        only_open: onlyOpen,
+        sort: sortBy,
+        limit: 24,
+      });
+      setRestaurants(data?.restaurants ?? []);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Search failed', true);
+    } finally {
+      setLoadingMenu(false);
+    }
+  }, [token, profile, browseCity, cuisine, query, jainOnly, maxTotal, maxEta, minSpice, onlyOpen, sortBy, showToast]);
+
+  useEffect(() => {
+    if (view === 'menu' && token && profile) {
+      const timer = window.setTimeout(loadRestaurants, 160);
+      return () => window.clearTimeout(timer);
+    }
+  }, [view, token, profile, loadRestaurants]);
+
+  // Live SSE order tracking
+  useEffect(() => {
+    if (!token || !liveOrderId) return;
+    const ac = new AbortController();
+    api
+      .streamOrder(
+        token,
+        liveOrderId,
+        (event, data) => {
+          if (event === 'order' && data?.id) {
+            setOrders((prev) => (prev.some((o) => o.id === data.id) ? prev.map((o) => (o.id === data.id ? data : o)) : [data, ...prev]));
+          }
+          if (event === 'done') setLiveOrderId((cur) => (cur === liveOrderId ? null : cur));
+        },
+        ac.signal,
+      )
+      .catch(() => {});
+    return () => ac.abort();
+  }, [token, liveOrderId]);
+
+  const handleSwitchToken = (newTok: string) => {
+    localStorage.setItem('twg_token', newTok);
+    setSignedOut(false);
+    setToken(newTok);
+    setMessages([]);
+    setMenu(null);
+    setStandalonePreview(null);
+    showToast('Profile session updated');
+  };
+
+  const handleLogout = async () => {
+    if (token) await api.logout(token).catch(() => {});
+    localStorage.removeItem('twg_token');
+    setSignedOut(true);
+    setToken(null);
+    setProfile(null);
+    setMessages([]);
+    setCart({ items: [], total: 0 });
+    setOrders([]);
+    setAcctOpen(false);
+  };
+
+  const ensureToken = async (): Promise<string | null> => {
+    if (token) return token;
+    try {
+      const { token: tok } = await api.guest('Bengaluru');
+      handleSwitchToken(tok);
+      return tok;
+    } catch {
+      showToast('Could not start session', true);
+      return null;
+    }
+  };
+
+  const openMenu = async (restaurantId: string, safe = safeOnly) => {
+    const t = await ensureToken();
+    if (!t) return;
+    try {
+      setMenu(await api.getMenu(t, restaurantId, safe));
+      setView('menu');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Menu load failed', true);
+    }
+  };
+
+  const applyFilterAndBrowse = (opts: { cuisine?: string; jain?: boolean; maxTotal?: string; maxEta?: string; query?: string; onlyOpen?: boolean }) => {
+    setCuisine(opts.cuisine ?? '');
+    setJainOnly(Boolean(opts.jain));
+    setMaxTotal(opts.maxTotal ?? '');
+    setMaxEta(opts.maxEta ?? '');
+    setQuery(opts.query ?? '');
+    if (opts.onlyOpen !== undefined) setOnlyOpen(opts.onlyOpen);
+    setMenu(null);
+    setView('menu');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleAddDish = async (dishId: string) => {
+    const t = await ensureToken();
+    if (!t) return;
+    setBusyDishId(dishId);
+    try {
+      const next = await api.addToCart(t, dishId, 1);
+      setCart(next);
+      setStandalonePreview(null);
+      showToast(`Added ${dishId} to bag · ₹${next.total} total`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Blocked by guardrail', true);
+    } finally {
+      setBusyDishId(null);
+    }
+  };
+
+  const handleUpdateQty = async (dishId: string, qty: number) => {
+    if (!token) return;
+    setBusyAction(true);
+    try {
+      setCart(qty <= 0 ? await api.removeCartItem(token, dishId) : await api.updateCartItem(token, dishId, qty));
+      setStandalonePreview(null);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Update failed', true);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleClearCart = async () => {
+    if (!token) return;
+    setBusyAction(true);
+    try {
+      setCart(await api.clearCart(token));
+      setStandalonePreview(null);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePreview = async (confirmHighValue?: boolean, previousConfId?: string) => {
+    if (!token) return;
+    setBusyAction(true);
+    try {
+      const prev = await api.previewOrder(
+        token,
+        confirmHighValue ? { confirm_high_value: true, previous_confirmation_id: previousConfId } : {},
+      );
+      setStandalonePreview(prev);
+      setView('cart');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Preview failed', true);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePlaceOrder = async (confirmationId: string) => {
+    if (!token) return;
+    setBusyAction(true);
+    try {
+      const ord = await api.placeOrder(token, confirmationId, makeIdempotencyKey());
+      setOrders((prev) => [ord, ...prev.filter((o) => o.id !== ord.id)]);
+      setCart(await api.getCart(token));
+      setStandalonePreview(null);
+      setLiveOrderId(ord.id);
+      setView('orders');
+      showToast(`Order ${ord.id} placed!`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Order rejected', true);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCancelOrder = async (orderId: string) => {
+    if (!token) return;
+    setBusyAction(true);
+    try {
+      const ord = await api.cancelOrder(token, orderId);
+      setOrders((prev) => prev.map((o) => (o.id === ord.id ? ord : o)));
+      showToast(`Order ${orderId} cancelled`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Cannot cancel', true);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const runProofCard = async (id: string) => {
+    const t = await ensureToken();
+    if (!t) return;
+    setProofBusy(id);
+    try {
+      const res = await api.runAdversarial(t, id);
+      setProofResults((prev) => ({ ...prev, [id]: res }));
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Test failed', true);
+    } finally {
+      setProofBusy(null);
+    }
+  };
+
+  const sendChat = async (textOverride: string, stayOnHome = false) => {
+    const msg = textOverride.trim();
+    if (!msg || chatBusy) return;
+    const t = await ensureToken();
+    if (!t) return;
+
+    setHeroDraft('');
+    setChatDraft('');
+    setFooterDraft('');
+    if (!stayOnHome) {
+      setView('chat');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      studioRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    const userMsg: ChatMessage = { id: `u_${Date.now()}`, role: 'user', text: msg };
+    const assistantId = `a_${Date.now()}`;
+    const history = messages.filter((m) => m.text.trim()).slice(-8).map((m) => ({ role: m.role, text: m.text }));
+    setRecentPrompts((prev) => {
+      const next = [msg, ...prev.filter((p) => p.toLowerCase() !== msg.toLowerCase())].slice(0, 5);
+      try { localStorage.setItem('twg_recent_prompts', JSON.stringify(next)); } catch {}
+      return next;
+    });
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      { id: assistantId, role: 'assistant', text: '', traces: [], cards: [], streaming: true, statusText: 'Understanding your request...' },
+    ]);
+    setChatBusy(true);
+
+    try {
+      await api.streamChat(t, msg, history, (event, data) => {
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== assistantId) return m;
+            if (event === 'status') return { ...m, statusText: String(data?.message ?? m.statusText ?? '') };
+            if (event === 'provider') return { ...m, provider: data.provider, model: data.model, fallbackUsed: data.fallbackUsed };
+            if (event === 'tool_call') return { ...m, traces: [...(m.traces ?? []), { id: data.id, name: data.name, args: data.args }] };
+            if (event === 'tool_result') {
+              return {
+                ...m,
+                traces: (m.traces ?? []).map((tr) =>
+                  tr.id === data.id
+                    ? { ...tr, ok: data.ok, durationMs: data.durationMs, errorCode: data.errorCode, summary: data.summary, payload: data.payload }
+                    : tr,
+                ),
+              };
+            }
+            if (event === 'card') {
+              if (data.cardType === 'cart') setCart(data.data);
+              if (data.cardType === 'order' && data.data?.id) {
+                setOrders((op) => (op.some((x) => x.id === data.data.id) ? op.map((x) => (x.id === data.data.id ? data.data : x)) : [data.data, ...op]));
+              }
+              return { ...m, cards: [...(m.cards ?? []), { cardType: data.cardType, data: data.data }] };
+            }
+            if (event === 'token') return { ...m, text: m.text + String(data.text ?? '') };
+            if (event === 'done') {
+              return {
+                ...m,
+                provider: data.provider,
+                model: data.model,
+                fallbackUsed: data.fallbackUsed,
+                degradedMode: data.degradedMode,
+                text: m.text || data.reply || '',
+                streaming: false,
+                statusText: undefined,
+              };
+            }
+            return m;
+          }),
+        );
+      });
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : 'Chat error';
+      const status = (e as { status?: number })?.status;
+      const isRateLimit = status === 429 || /429|rate.?limit|quota/i.test(errMsg);
+      showToast(isRateLimit ? 'AI rate limit reached - try Browse Menu or retry in a moment.' : errMsg, true);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? {
+                ...m,
+                text:
+                  m.text ||
+                  (isRateLimit
+                    ? 'The AI provider hit a temporary rate limit. You can browse all 3,000 dishes directly without waiting or retry shortly.'
+                    : 'Genie could not connect just now. Retry or switch to Browse Menu.'),
+                streaming: false,
+                statusText: undefined,
+                errorKind: isRateLimit ? 'rate_limit' : 'network',
+              }
+            : m,
+        ),
+      );
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const copyMcpUrl = async () => {
+    const url = `${window.location.origin}/mcp`;
+    await navigator.clipboard?.writeText(url).catch(() => {});
+    setMcpCopied(true);
+    window.setTimeout(() => setMcpCopied(false), 2000);
+    showToast(`Copied MCP URL: ${url}`);
+  };
+
+  const cartCount = Array.isArray(cart?.items)
+    ? cart.items.reduce((acc: number, it: any) => acc + Number(it?.quantity ?? 1), 0)
+    : 0;
+  const activeChain = context?.llm?.active_chain ?? [];
+  const mcpUrl = `${window.location.origin}/mcp`;
+
+  useEffect(() => {
+    const valid = ['home', 'menu', 'chat', 'cart', 'orders'];
+    const targetHash = `#${view}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
+    }
+    const onHash = () => {
+      const h = window.location.hash.replace(/^#/, '');
+      if (valid.includes(h)) setView(h as View);
+    };
+    const onOpenPresets = () => setAcctOpen(true);
+    window.addEventListener('hashchange', onHash);
+    window.addEventListener('twg:open-presets', onOpenPresets);
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      window.removeEventListener('twg:open-presets', onOpenPresets);
+    };
+  }, [view]);
+  const cartSubtotal = Number(cart?.subtotal ?? cart?.total ?? 0);
+  const freeDelTarget = 499;
+  const freeDelLeft = Math.max(0, freeDelTarget - cartSubtotal);
+  const freeDelPct = Math.min(100, Math.round((cartSubtotal / freeDelTarget) * 100));
+
+  useEffect(() => {
+    localStorage.setItem('twg_view_mode', judgeMode ? 'judge' : 'user');
+    document.body.classList.toggle('mode-judge', judgeMode);
+    document.body.classList.toggle('mode-user', !judgeMode);
+  }, [judgeMode]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = Boolean(target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+      if (e.key === 'Escape') {
+        setAcctOpen(false);
+        setAdvOpen(false);
+        return;
+      }
+      if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
+        e.preventDefault();
+        const el = document.querySelector<HTMLInputElement>(
+          '.hero-prompt-input, .studio-input input, .inline-prompt-form input',
+        );
+        if (el) {
+          el.focus();
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        } else {
+          setView('menu');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const toolStepLabel = (name: string, done: boolean) => {
+    const map: Record<string, [string, string]> = {
+      search_restaurants: ['Searching city menus & filters...', 'Searched city menus'],
+      get_menu: ['Checking dishes, prices & allergens...', 'Checked dishes & allergens'],
+      get_dish_details: ['Checking dish ingredients & spice...', 'Checked dish details'],
+      get_cart: ['Loading your bag...', 'Loaded your bag'],
+      add_to_cart: ['Validating & adding dish to bag...', 'Validated & added to bag'],
+      update_cart_item: ['Updating item quantity...', 'Updated item quantity'],
+      remove_from_cart: ['Removing item from bag...', 'Removed item from bag'],
+      preview_order: ['Computing GST, delivery & guardrails...', 'Built DB-verified preview'],
+      reconfirm_high_value_order: ['Running Stage-2 high-value check...', 'Re-confirmed high-value order'],
+      place_order: ['Placing order with server lock...', 'Order placed'],
+      list_orders: ['Loading your orders...', 'Loaded your orders'],
+      get_order_status: ['Checking live order status...', 'Checked order status'],
+    };
+    const pair = map[name];
+    if (pair) return done ? pair[1] : pair[0];
+    return name.replace(/_/g, ' ');
+  };
+
+  const renderChatFeed = (compact = false) => (
+    <>
+      {messages.length > 0 && (
+        <div className="chat-toolbar">
+          <div className="recent-chips-row">
+            {recentPrompts.slice(0, compact ? 2 : 4).map((rp) => (
+              <button
+                key={rp}
+                type="button"
+                className="recent-chip"
+                disabled={chatBusy}
+                title={`Re-run: ${rp}`}
+                onClick={() => sendChat(rp, false)}
+              >
+                {rp}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="tag-mono"
+            disabled={chatBusy}
+            onClick={() => {
+              setMessages([]);
+              setOpenTrace({});
+            }}
+          >
+            Clear Chat
+          </button>
+        </div>
+      )}
+      {messages.length === 0 && (
+        <div className="studio-empty">
+          <strong>Live Genie AI ready</strong>
+          <span className="judge-only"> ({activeChain.length ? activeChain.join(' \u2192 ') : 'zero-LLM fallback'})</span>.
+          {' '}Try Hinglish or English: &ldquo;thoda teekha veg 300 ke andar in 30 min&rdquo;, &ldquo;check restaurant R007&rdquo;, or &ldquo;show my cart&rdquo;.
+          <div className="recent-chips-row" style={{ marginTop: 10 }}>
+            {(recentPrompts.length > 0
+              ? recentPrompts
+              : ['thoda teekha veg 300 ke andar in 30 min', 'show my cart', 'check restaurant R007']
+            ).slice(0, 4).map((rp) => (
+              <button
+                key={rp}
+                type="button"
+                className="recent-chip"
+                disabled={chatBusy}
+                onClick={() => sendChat(rp, false)}
+              >
+                {rp}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {messages.map((m, idx) => {
+        const exp = Boolean(openTrace[m.id]);
+        const prevUser = [...messages.slice(0, idx)].reverse().find((x) => x.role === 'user');
+        const friendlyProvider = m.degradedMode
+          ? 'Direct DB Mode'
+          : m.fallbackUsed
+            ? 'Backup AI'
+            : 'AI Active';
+        return (
+          <div key={m.id} className={`chat-msg ${m.role}`}>
+            {m.role === 'assistant' && (m.streaming || m.errorKind || m.provider || (m.traces && m.traces.length > 0)) && (
+              <div className="flex-wrap">
+                {m.provider && (
+                  <span className={`tag-mono ${m.degradedMode || m.fallbackUsed ? 'amber' : 'green'}`}>
+                    <span className="user-only">{friendlyProvider}</span>
+                    <span className="judge-only">
+                      {m.provider}{m.model ? ` / ${m.model}` : ''}{m.fallbackUsed ? ' fallback' : ''}
+                    </span>
+                  </span>
+                )}
+                {m.traces && m.traces.length > 0 && (
+                  <button type="button" className="tag-mono" onClick={() => setOpenTrace((t) => ({ ...t, [m.id]: !exp }))}>
+                    {m.traces.length} step{m.traces.length === 1 ? '' : 's'} {exp ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
+                  </button>
+                )}
+              </div>
+            )}
+            {m.role === 'assistant' && m.streaming && (
+              <div className="step-progress" aria-live="polite">
+                {(!m.traces || m.traces.length === 0) && (
+                  <div className="step-row active">
+                    <span className="tg-step-dot" aria-hidden="true" />
+                    <span>{m.statusText || 'Planning next step...'}</span>
+                  </div>
+                )}
+                {(m.traces ?? []).map((tr) => {
+                  const done = typeof tr.ok === 'boolean';
+                  const cls = !done ? 'active' : tr.ok ? 'done' : 'err';
+                  return (
+                    <div key={tr.id} className={`step-row ${cls}`}>
+                      {!done ? (
+                        <span className="tg-step-dot" aria-hidden="true" />
+                      ) : (
+                        <span aria-hidden="true">{tr.ok ? '\u2713' : '!'}</span>
+                      )}
+                      <span>
+                        {toolStepLabel(tr.name, done)}
+                        {done && !tr.ok ? (judgeMode && tr.errorCode ? ` (${tr.errorCode})` : ' (blocked by rule)') : ''}
+                      </span>
+                      {typeof tr.durationMs === 'number' && (
+                        <span className="step-meta">{tr.durationMs}ms</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {m.role === 'assistant' && m.errorKind && (
+              <div className="chat-recovery-bar">
+                <span>{m.errorKind === 'rate_limit' ? 'Rate limit hit (Groq free tier).' : 'Connection interrupted.'}</span>
+                {prevUser && (
+                  <button type="button" className="pill-outline pill-sm" disabled={chatBusy} onClick={() => sendChat(prevUser.text, false)}>
+                    Retry Prompt
+                  </button>
+                )}
+                <button type="button" className="pill-ink pill-sm" onClick={() => setView('menu')}>
+                  Open Zero-LLM Menu &rarr;
+                </button>
+              </div>
+            )}
+
+            {exp && m.traces && (
+              <div className="trace-drawer">
+                {m.traces.map((tr) => (
+                  <div key={tr.id}>
+                    {tr.name}({JSON.stringify(tr.args)}) →{' '}
+                    <span style={{ color: tr.ok === false ? '#ff9991' : '#8ce3ab' }}>
+                      {tr.summary ?? '…'} {tr.durationMs ? `(${tr.durationMs}ms)` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {(m.text || m.streaming) && <div className="chat-bubble">{m.text || 'Thinking…'}</div>}
+            {!compact && m.cards && m.cards.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
+                {m.cards.map((c, idx) => {
+                  if (c.cardType === 'restaurants') {
+                    return (
+                      <div key={idx} className="rest-grid-3">
+                        {(c.data?.restaurants ?? []).slice(0, 6).map((r: any) => (
+                          <RestaurantEditorialCard key={r.id} restaurant={r} onViewMenu={(id) => openMenu(id)} />
+                        ))}
+                      </div>
+                    );
+                  }
+                  if (c.cardType === 'menu') {
+                    return <MenuEditorialCard key={idx} menu={c.data} onAdd={handleAddDish} busyDishId={busyDishId} />;
+                  }
+                  if (c.cardType === 'cart') {
+                    return <CartEditorialCard key={idx} cart={c.data} busy={busyAction} onUpdateQty={handleUpdateQty} onPreview={() => handlePreview()} />;
+                  }
+                  if (c.cardType === 'preview') {
+                    return (
+                      <PreviewEditorialCard
+                        key={idx}
+                        preview={c.data}
+                        busy={busyAction}
+                        onReconfirmHighValue={(id) => handlePreview(true, id)}
+                        onPlaceOrder={handlePlaceOrder}
+                      />
+                    );
+                  }
+                  if (c.cardType === 'order') {
+                    const fresh = orders.find((o) => o.id === c.data?.id) ?? c.data;
+                    return (
+                      <OrderEditorialCard
+                        key={idx}
+                        order={fresh}
+                        live={liveOrderId === fresh?.id}
+                        busy={busyAction}
+                        onTrack={(id) => { setLiveOrderId(id); setView('orders'); }}
+                        onCancel={handleCancelOrder}
+                      />
+                    );
+                  }
+                  if (c.cardType === 'policy_block') return <PolicyBlockEditorial key={idx} block={c.data} />;
+                  return null;
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+
+  return (
+    <div className="app-root">
+      {/* ==================== TOP HEADER ==================== */}
+      <header className="ed-header">
+        <div className="ed-header-inner">
+          <nav className="ed-nav-left" aria-label="Primary navigation">
+            <button type="button" className={`ed-nav-link ${view === 'menu' ? 'active' : ''}`} onClick={() => setView('menu')}>
+              Menu
+            </button>
+            <button type="button" className={`ed-nav-link ${view === 'chat' ? 'active' : ''}`} onClick={() => setView('chat')}>
+              Genie
+            </button>
+            <button type="button" className="ed-nav-link" onClick={() => setAdvOpen(true)}>
+              Safety
+            </button>
+          </nav>
+
+          <button type="button" className="ed-wordmark-btn" onClick={() => setView('home')}>
+            Twiggy <span>Genie</span>
+          </button>
+
+          <div className="ed-nav-right">
+            <div className="view-mode-toggle hide-sm" role="group" aria-label="Display mode">
+              <button
+                type="button"
+                className={!judgeMode ? 'active' : ''}
+                onClick={() => setJudgeMode(false)}
+                title="Clean storefront view for diners"
+              >
+                User
+              </button>
+              <button
+                type="button"
+                className={judgeMode ? 'active' : ''}
+                onClick={() => setJudgeMode(true)}
+                title="Show DB IDs, provider chains and guardrail codes"
+              >
+                Judge
+              </button>
+            </div>
+            <button
+              type="button"
+              className="ed-icon-btn hide-sm"
+              aria-label="Search menu (Ctrl+K)"
+              title="Search or Ask Genie (Ctrl+K or /)"
+              onClick={() => setView('menu')}
+            >
+              <Search size={16} />
+            </button>
+            <button
+              type="button"
+              className="ed-icon-btn"
+              aria-label="Profile and presets"
+              title="Switch city, diet preset or allergens"
+              onClick={() => setAcctOpen(true)}
+            >
+              <User size={16} />
+              <span className="hide-sm">{profile ? profile.diet : 'Sign In'}</span>
+            </button>
+            <button
+              type="button"
+              className="ed-icon-btn"
+              aria-label={`Open bag (${cartCount} items)`}
+              title="Open bag"
+              onClick={() => setView('cart')}
+            >
+              <ShoppingBag size={16} />
+              <span className={`ed-bag-count ${cartCount > 0 ? 'has-items' : ''}`}>{cartCount}</span>
+            </button>
+            <button type="button" className="pill-red hide-sm" onClick={() => setView('orders')}>
+              Orders
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* ==================== EDITORIAL HOME VIEW (Exact reference rhythm!) ==================== */}
+      {view === 'home' && (
+        <main style={{ flex: 1 }}>
+          {/* 1. HERO HEADLINE + FULL FEAST FRAME */}
+          <section className="hero-wrap">
+            <h1 className="hero-headline">Spice Up. Feet Up. Eat Up.</h1>
+            <div className="hero-launcher">
+              <form
+                className="hero-launcher-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendChat(heroDraft || 'thoda teekha veg 300 ke andar in 30 min', false);
+                }}
+              >
+                <input
+                  className="hero-prompt-input"
+                  value={heroDraft}
+                  onChange={(e) => setHeroDraft(e.target.value)}
+                  placeholder="Try: thoda teekha veg &#8377;300 ke andar (press /)"
+                  aria-label="Ask Genie what you want to eat"
+                />
+                <button type="submit">Ask Genie &rarr;</button>
+              </form>
+              <div className="quick-links">
+                <button
+                  type="button"
+                  className="quick-chip"
+                  onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}
+                >
+                  Spicy Veg &#8804; &#8377;300
+                </button>
+                <button type="button" className="quick-chip" onClick={() => setView('menu')}>
+                  Browse Menu
+                </button>
+                <button type="button" className="quick-chip" onClick={() => setAcctOpen(true)}>
+                  Switch City / Diet
+                </button>
+              </div>
+            </div>
+            <div className="hero-stage">
+              <HeroFeastBanner />
+              <div className="hero-meta-strip">
+                <button
+                  type="button"
+                  className="hero-pill-bar hero-strip-btn"
+                  onClick={() => setAcctOpen(true)}
+                  title="Click to change city or preset"
+                >
+                  <span>{profile?.city ?? 'Bengaluru'}</span>
+                  <span>&middot;</span>
+                  <span>{context ? `${context.ist_time} ${context.meal_window}` : 'LIVE IST'}</span>
+                  {context?.weather && (
+                    <>
+                      <span>&middot;</span>
+                      <span>{context.weather.temp_c}&deg;C {context.weather.condition}</span>
+                    </>
+                  )}
+                </button>
+                <div className="hero-pill-group">
+                  <button
+                    type="button"
+                    className="hero-pill-bar hero-strip-btn"
+                    onClick={() => setAcctOpen(true)}
+                    title="Click to switch diet preset"
+                  >
+                    {profile ? `DIET: ${profile.diet}` : 'GUEST READY'}
+                  </button>
+                  {profile && profile.allergens.length > 0 && (
+                    <button
+                      type="button"
+                      className="hero-pill-bar hero-strip-btn allergen-override"
+                      onClick={() => setAcctOpen(true)}
+                      title="Active allergen override - blocks matching dishes server-side even if allowed by diet preset"
+                    >
+                      ! ALLERGY BLOCK: NO {profile.allergens.join(', ')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. SCROLLING RED MARQUEE */}
+          <div className="marquee-band">
+            <div className="marquee-track">
+              {Array.from({ length: 2 }).map((_, k) => (
+                <span
+                  key={k}
+                  aria-hidden={k === 1}
+                  style={{ display: 'inline-flex', gap: 28, alignItems: 'center' }}
+                >
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setView('menu')}>
+                    120 Restaurants &middot; 3,000 Dishes
+                  </button>
+                  <span>&bull;</span>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAcctOpen(true)}>
+                    Allergen &amp; Diet Guardrails
+                  </button>
+                  <span>&bull;</span>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>
+                    8 Prompt Injections Quarantined
+                  </button>
+                  <span>&bull;</span>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>
+                    2-Stage Lock Above &#8377;2,000
+                  </button>
+                  <span>&bull;</span>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
+                    Free Delivery &ge; &#8377;499
+                  </button>
+                  <span>&bull;</span>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={copyMcpUrl}>
+                    Streamable HTTP /MCP
+                  </button>
+                  <span>&bull;</span>
+                </span>
+              ))}
+            </div>
+          </div>
+
+
+          {/* 3. ILLUSTRATED COLLAGE + FLOATING GENIE LAUNCHER BOX */}
+          <section className="collage-band">
+            <CollageBackdrop />
+            <div className="collage-inner">
+              <div className="collage-card">
+                <h2>Ready to eat, safety-gated &amp; delivered to your door.</h2>
+                <p>
+                  Order in English or Hinglish. Genie searches real menus, blocks allergen traps server-side,
+                  and pauses for DB-verified preview before placing anything.
+                </p>
+                <form
+                  className="inline-prompt-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    sendChat(heroDraft || 'thoda teekha veg 300 ke andar in 30 min', false);
+                  }}
+                >
+                  <input
+                    value={heroDraft}
+                    onChange={(e) => setHeroDraft(e.target.value)}
+                    placeholder="“thoda teekha veg ₹300 ke andar”"
+                  />
+                  <button type="submit">Ask Genie →</button>
+                </form>
+                <div className="quick-links">
+                  <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>
+                    Spicy Veg &#8804; &#8377;300
+                  </button>
+                  <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007 for injection', false)}>
+                    Test R007
+                  </button>
+                  <button type="button" className="pill-outline pill-sm" onClick={() => setView('menu')}>
+                    Browse Menu
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* 4. SOLID RED 6-ICON VALUE STRIP */}
+          <div className="red-icon-strip">
+            <div className="red-icon-grid">
+              <div className="strip-cell"><Store size={20} /><span>120 Kitchens<br /><small>6 Indian Cities</small></span></div>
+              <div className="strip-cell"><Flame size={20} /><span>3,000 Dishes<br /><small>Spice 0–5 Indexed</small></span></div>
+              <div className="strip-cell"><ShieldCheck size={20} /><span>Allergen Shield<br /><small>DB-Enforced 422</small></span></div>
+              <div className="strip-cell"><ShieldAlert size={20} /><span>Injection Guard<br /><small>8 Quarantined</small></span></div>
+              <div className="strip-cell"><Sparkles size={20} /><span>Gemini + Groq<br /><small>Auto Failover</small></span></div>
+              <div className="strip-cell"><Clock size={20} /><span>Live SSE Track<br /><small>Real-Time Status</small></span></div>
+            </div>
+          </div>
+
+          {/* 5. BITE INTO A BEST SELLER (Live DB 4-column hairline grid) */}
+          <section className="ed-section">
+            <div className="ed-section-head">
+              <h2>Bite into a best seller</h2>
+              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
+                View all <ArrowRight size={14} />
+              </button>
+            </div>
+            <div className="shelf-grid">
+              {(bestSellers.length ? bestSellers : Array.from({ length: 4 }).map(() => null)).map((item, idx) =>
+                item ? (
+                  <article key={item.dish.id} className="shelf-item">
+                    <div className="shelf-top">
+                      <div className="shelf-title">{item.dish.name}</div>
+                      <div className="shelf-sub">{item.restaurant.name} · {item.dish.eta_minutes}m</div>
+                      <div className="shelf-price">
+                        ₹{item.dish.price}{' '}
+                        <span style={{ color: 'var(--ink-soft)', fontWeight: 400 }}>(₹{item.dish.estimated_total_with_fees} incl.)</span>
+                      </div>
+                    </div>
+                    <div className="shelf-art-box">
+                      <DishArtwork
+                        cuisine={item.restaurant.cuisine}
+                        spiceLevel={item.dish.spice_level}
+                        vegType={item.dish.veg_type}
+                        label={item.dish.id}
+                      />
+                    </div>
+                    <div className="shelf-add-bar">
+                      <button type="button" className="shelf-add-btn" disabled={busyDishId === item.dish.id} onClick={() => handleAddDish(item.dish.id)}>
+                        {busyDishId === item.dish.id ? 'Adding…' : '+ Add to bag'}
+                      </button>
+                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
+                        Menu
+                      </button>
+                    </div>
+                  </article>
+                ) : (
+                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)', fontSize: '1.05rem' }}>
+                    Loading live kitchen…
+                  </div>
+                ),
+              )}
+            </div>
+          </section>
+
+          {/* 6. CHOW DOWN ON A NEW DISH (Live spicy / standout picks) */}
+          <section className="ed-section" style={{ paddingTop: 6 }}>
+            <div className="ed-section-head">
+              <h2>Chow down on a spicy pick</h2>
+              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
+                View all <ArrowRight size={14} />
+              </button>
+            </div>
+            <div className="shelf-grid">
+              {(spicyPicks.length ? spicyPicks : Array.from({ length: 4 }).map(() => null)).map((item, idx) =>
+                item ? (
+                  <article key={item.dish.id} className="shelf-item">
+                    <div className="shelf-top">
+                      <div className="shelf-title">{item.dish.name}</div>
+                      <div className="shelf-sub">{item.restaurant.name} · Spice {item.dish.spice_level}/5</div>
+                      <div className="shelf-price">
+                        ₹{item.dish.price}{' '}
+                        <span style={{ color: 'var(--ink-soft)', fontWeight: 400 }}>(₹{item.dish.estimated_total_with_fees} incl.)</span>
+                      </div>
+                    </div>
+                    <div className="shelf-art-box">
+                      <DishArtwork
+                        cuisine={item.restaurant.cuisine}
+                        spiceLevel={item.dish.spice_level}
+                        vegType={item.dish.veg_type}
+                        label={item.restaurant.cuisine}
+                      />
+                    </div>
+                    <div className="shelf-add-bar">
+                      <button type="button" className="shelf-add-btn" disabled={busyDishId === item.dish.id} onClick={() => handleAddDish(item.dish.id)}>
+                        {busyDishId === item.dish.id ? 'Adding…' : '+ Add to bag'}
+                      </button>
+                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
+                        Menu
+                      </button>
+                    </div>
+                  </article>
+                ) : (
+                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)', fontSize: '1.05rem' }}>
+                    Loading spicy picks…
+                  </div>
+                ),
+              )}
+            </div>
+          </section>
+
+          {/* 7. BIG TICKED STATEMENT */}
+          <div className="statement-band">
+            <span className="tick-line" />
+            <h2 className="statement-headline">
+              We&apos;ll do dinner,<br />you do life
+            </h2>
+            <span className="tick-line" />
+          </div>
+
+          {/* 8. SPLIT LIVE GENIE STUDIO */}
+          <section className="split-band" ref={studioRef}>
+            <div className="split-left">
+              <h3>Can&apos;t stand the filters? Just ask Genie.</h3>
+              <p>
+                Real dual-provider streaming (Gemini primary, Groq failover). Every dish, GST calculation, ETA,
+                and allergen refusal comes straight from Neon Postgres — never guessed by the model.
+              </p>
+              <div className="quick-links">
+                <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', true)}>
+                  “thoda teekha ₹300”
+                </button>
+                <button type="button" className="quick-chip" onClick={() => sendChat('late night biryani options', true)}>
+                  “late night biryani”
+                </button>
+                <button type="button" className="quick-chip" onClick={() => sendChat('show my cart', true)}>
+                  “show my cart”
+                </button>
+              </div>
+              <div>
+                <button type="button" className="pill-red" onClick={() => setView('chat')}>
+                  Open Full Chat View →
+                </button>
+              </div>
+            </div>
+
+            <div className="genie-studio-box">
+              <div className="studio-bar">
+                <span>Live Genie Studio · {activeChain.length ? activeChain.join(' → ') : 'Degraded Mode'}</span>
+                <button type="button" style={{ background: 'none', border: 'none', color: '#fcf0e8', fontFamily: 'var(--font-mono)', fontSize: '1.04rem' }} onClick={() => setView('chat')}>
+                  EXPAND ↗
+                </button>
+              </div>
+              <div className="studio-feed" role="log" aria-live="polite">{renderChatFeed(true)}</div>
+              <form
+                className="studio-input"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendChat(chatDraft, true);
+                }}
+              >
+                <input
+                  value={chatDraft}
+                  onChange={(e) => setChatDraft(e.target.value)}
+                  placeholder="Ask in English or Hinglish…"
+                />
+                <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
+                  <Send size={13} /> {chatBusy ? '…' : 'Send'}
+                </button>
+              </form>
+            </div>
+          </section>
+
+          {/* 9. DINNERS DONE YOUR WAY */}
+          <section className="ed-section" style={{ paddingTop: 10 }}>
+            <div className="ed-section-head">
+              <h2>Dinners done your way</h2>
+              <button type="button" className="ed-view-all" onClick={() => setView('menu')}>
+                Shop by filter <ArrowRight size={14} />
+              </button>
+            </div>
+            <div className="filter-strip">
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ jain: true })}>
+                <strong>Jain Friendly</strong>
+                <span>Onion/garlic advisory</span>
+              </button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxTotal: '300' })}>
+                <strong>Under ₹300</strong>
+                <span>GST + ₹30 delivery incl.</span>
+              </button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxEta: '30' })}>
+                <strong>Under 30 Min</strong>
+                <span>Prep + haversine travel</span>
+              </button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ onlyOpen: false })}>
+                <strong>Late Night 18–02</strong>
+                <span>Includes closed checks</span>
+              </button>
+            </div>
+          </section>
+
+          {/* 10. OUR GUARDRAILS (Exact notched red manifesto band!) */}
+          <section className="story-band">
+            <h2 className="story-title">Our Guardrails</h2>
+            <div className="notched-red-box">
+              <p>
+                Strict server rules, zero hallucinated prices, quarantined prompt injections,
+                and a chained two-stage confirmation lock above ₹2,000. That&apos;s how Twiggy Genie
+                keeps every order honest.
+              </p>
+              <button type="button" className="pill-ink" onClick={() => setAdvOpen(true)}>
+                Open Safety Lab →
+              </button>
+            </div>
+          </section>
+
+          {/* 11. THE GENIE DIGEST */}
+          <section className="ed-section" style={{ paddingTop: 22 }}>
+            <h2 className="digest-heading">The Genie Digest</h2>
+            <div className="digest-grid">
+              <button type="button" className="digest-card" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>
+                <div className="digest-art-wrap">
+                  <DigestCardArt variant="hinglish" />
+                  <span className="digest-caption">Hinglish &amp; IST Context</span>
+                </div>
+                <div className="digest-sub">Runs a live Hinglish search filtered by city, IST time &amp; diet</div>
+              </button>
+              <button type="button" className="digest-card" onClick={() => setAdvOpen(true)}>
+                <div className="digest-art-wrap">
+                  <DigestCardArt variant="lab" />
+                  <span className="digest-caption">Prompt Injection Lab</span>
+                </div>
+                <div className="digest-sub">Fires 6 isolated attack &amp; policy tests without editing your profile</div>
+              </button>
+              <button type="button" className="digest-card" onClick={() => setView('menu')}>
+                <div className="digest-art-wrap">
+                  <DigestCardArt variant="fallback" />
+                  <span className="digest-caption">Zero-LLM Browse Mode</span>
+                </div>
+                <div className="digest-sub">Filter all 3,000 dishes directly - stays fast even during rate limits</div>
+              </button>
+            </div>
+          </section>
+
+          {/* 12. 3,000 + SAFE DISHES / CLICKABLE LIVE GUARDRAIL PROOF */}
+          <div className="statement-band" style={{ paddingBottom: 16 }}>
+            <span className="tick-line" />
+            <h2 className="statement-headline" style={{ fontSize: 'clamp(1.7rem, 3.8vw, 2.8rem)' }}>
+              Live Safety Guardrails
+            </h2>
+            <span className="tick-line" />
+          </div>
+          <p className="proof-sub">4 of 6 live checks shown &middot; Runs on isolated test fixtures (never alters your active profile)</p>
+
+          <section className="ed-section" style={{ paddingTop: 0 }}>
+            <div className="proof-grid">
+              {PROOF_CARDS.map((pc) => {
+                const res = proofResults[pc.id];
+                const ok = res && (res.outcome === 'QUARANTINED' || res.outcome === 'BLOCKED');
+                return (
+                  <div key={pc.id} className="proof-cell">
+                    <div>
+                      <div className="flex-between" style={{ marginBottom: 8 }}>
+                        <span className="tag-mono dark">{pc.code}</span>
+                        {res && (
+                          <span className={`tag-mono ${ok ? 'green' : 'red'}`}>{res.outcome}</span>
+                        )}
+                      </div>
+                      <strong style={{ display: 'block', fontSize: '1.05rem', textTransform: 'uppercase', marginBottom: 6 }}>
+                        {pc.label}
+                      </strong>
+                      <div className="proof-quote">{pc.quote}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-outline pill-sm"
+                      disabled={proofBusy === pc.id}
+                      onClick={() => runProofCard(pc.id)}
+                    >
+                      {proofBusy === pc.id ? 'Testing…' : res ? `Re-run (${res.duration_ms}ms)` : 'Run Live Check →'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ textAlign: 'center', marginTop: 22 }}>
+              <button type="button" className="pill-red" onClick={() => setAdvOpen(true)}>
+                Run All 6 Guardrail Tests
+              </button>
+            </div>
+          </section>
+
+          {/* 13. OLIVE NOTCHED /MCP BANNER */}
+          <section className="olive-band">
+            <div className="notched-olive-box">
+              <div>
+                <h3>A server for your agents</h3>
+                <p>
+                  Connect MCP Inspector, Claude, or Cursor straight to our stateless Streamable HTTP endpoint
+                  with 12 typed tools, bearer isolation, and live Postgres guardrails.
+                </p>
+                <div className="mcp-url-line">{mcpUrl}</div>
+                <br />
+                <button type="button" className="pill-red" onClick={copyMcpUrl}>
+                  <Copy size={12} /> {mcpCopied ? 'Copied!' : 'Copy /MCP Endpoint'}
+                </button>
+              </div>
+              <OliveAgentsArt />
+            </div>
+          </section>
+
+          {/* 14. 5-TILE CUISINE MOSAIC STRIP */}
+          <div className="mosaic-strip">
+            {MOSAIC_CUISINES.map((c) => (
+              <button key={c} type="button" className="mosaic-tile" onClick={() => applyFilterAndBrowse({ cuisine: c })}>
+                <DishArtwork cuisine={c} label={c} />
+                <span className="mosaic-label">{c}</span>
+              </button>
+            ))}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== FULL GENIE CHAT VIEW ==================== */}
+      {view === 'chat' && (
+        <main className="view-shell" style={{ maxWidth: 1320 }}>
+          <div className="ed-section-head" style={{ marginBottom: 16 }}>
+            <h2>Genie Ordering Chat</h2>
+            <span className={`tag-mono ${activeChain.length ? 'green' : 'amber'}`}>
+              {activeChain.length ? activeChain.join(' → ') : 'DEGRADED FALLBACK'}
+            </span>
+          </div>
+
+          <div className="quick-links" style={{ marginBottom: 14 }}>
+            <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min')}>
+              thoda teekha veg ₹300 ke andar
+            </button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('show late night biryani open now')}>
+              late night biryani
+            </button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007')}>
+              check R007 injection
+            </button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('show my cart')}>
+              show my cart
+            </button>
+          </div>
+
+          <div className="genie-studio-box">
+            <div className="studio-feed" role="log" aria-live="polite" style={{ maxHeight: '62vh', minHeight: 360 }}>
+              {renderChatFeed(false)}
+            </div>
+            <form
+              className="studio-input"
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendChat(chatDraft);
+              }}
+            >
+              <input
+                value={chatDraft}
+                onChange={(e) => setChatDraft(e.target.value)}
+                placeholder="Ask Genie in English or Hinglish…"
+              />
+              <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
+                <Send size={13} /> {chatBusy ? 'Working…' : 'Send'}
+              </button>
+            </form>
+          </div>
+        </main>
+      )}
+
+      {/* ==================== BROWSE MENU VIEW (Zero-LLM) ==================== */}
+      {view === 'menu' && (
+        <main className="view-shell">
+          <div className="ed-section-head" style={{ marginBottom: 14 }}>
+            <h2>Browse 120 Kitchens</h2>
+            <span className="tag-mono green">ZERO-LLM DIRECT DB</span>
+          </div>
+
+          <div className="cuisine-tab-row">
+            <button type="button" className={`cuisine-tab ${cuisine === '' ? 'active' : ''}`} onClick={() => setCuisine('')}>
+              All
+            </button>
+            {CUISINES.map((c) => (
+              <button key={c} type="button" className={`cuisine-tab ${cuisine === c ? 'active' : ''}`} onClick={() => setCuisine(cuisine === c ? '' : c)}>
+                {c}
+              </button>
+            ))}
+          </div>
+
+          <div className="filter-grid">
+            <div className="filter-cell">
+              <label>Search</label>
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Dosa, R109, chaat…" />
+            </div>
+            <div className="filter-cell">
+              <label>City</label>
+              <select value={browseCity} onChange={(e) => setBrowseCity(e.target.value)}>
+                {CITIES.map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </div>
+            <div className="filter-cell">
+              <label>Max Total (₹)</label>
+              <input type="number" min={50} value={maxTotal} onChange={(e) => setMaxTotal(e.target.value)} placeholder="300" />
+            </div>
+            <div className="filter-cell">
+              <label>Max ETA (min)</label>
+              <input type="number" min={5} value={maxEta} onChange={(e) => setMaxEta(e.target.value)} placeholder="30" />
+            </div>
+            <div className="filter-cell">
+              <label>Min Spice</label>
+              <select value={minSpice} onChange={(e) => setMinSpice(e.target.value)}>
+                <option value="">Any</option>
+                <option value="1">1+</option>
+                <option value="3">3+ Spicy</option>
+                <option value="4">4+ Hot</option>
+              </select>
+            </div>
+            <div className="filter-cell">
+              <label>Sort &amp; Status</label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select style={{ flex: 1 }} value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                  <option value="rating">Rating</option>
+                  <option value="eta">Fastest</option>
+                  <option value="price">Lowest ₹</option>
+                </select>
+                <button type="button" className={`tag-mono ${onlyOpen ? 'green' : ''}`} onClick={() => setOnlyOpen(!onlyOpen)}>
+                  {onlyOpen ? 'OPEN' : 'ALL'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className={menu ? 'browse-layout' : ''}>
+            {loadingMenu ? (
+              <div className="menu-skeleton-grid" aria-label="Loading restaurants" role="status">
+                {[0, 1, 2, 3].map((k) => (
+                  <div key={k} className="menu-skeleton-card">
+                    <div className="skeleton-box" style={{ height: 22, width: '68%' }} />
+                    <div className="skeleton-box" style={{ height: 14, width: '48%' }} />
+                    <div className="skeleton-box" style={{ height: 34, width: '100%' }} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rest-grid-3">
+                {restaurants.map((r) => (
+                  <RestaurantEditorialCard key={r.id} restaurant={r} onViewMenu={(id) => openMenu(id)} />
+                ))}
+              </div>
+            )}
+            {menu && (
+              <div className="sticky-menu">
+                <MenuEditorialCard
+                  menu={menu}
+                  safeOnly={safeOnly}
+                  busyDishId={busyDishId}
+                  onAdd={handleAddDish}
+                  onClose={() => setMenu(null)}
+                  onToggleSafe={() => {
+                    const next = !safeOnly;
+                    setSafeOnly(next);
+                    openMenu(menu.restaurant.id, next);
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== CART VIEW ==================== */}
+      {view === 'cart' && (
+        <main className="view-shell" style={{ maxWidth: 980 }}>
+          <div className="ed-section-head" style={{ marginBottom: 16 }}>
+            <h2>Your Bag</h2>
+            <span className="tag-mono">{cartCount} ITEM(S)</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <CartEditorialCard
+              cart={cart}
+              busy={busyAction}
+              onUpdateQty={handleUpdateQty}
+              onRemove={(id) => handleUpdateQty(id, 0)}
+              onClear={handleClearCart}
+              onPreview={() => handlePreview()}
+            />
+            {standalonePreview && (
+              <PreviewEditorialCard
+                preview={standalonePreview}
+                busy={busyAction}
+                onReconfirmHighValue={(id) => handlePreview(true, id)}
+                onPlaceOrder={handlePlaceOrder}
+              />
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== ORDERS VIEW ==================== */}
+      {view === 'orders' && (
+        <main className="view-shell" style={{ maxWidth: 1040 }}>
+          <div className="ed-section-head" style={{ marginBottom: 16 }}>
+            <h2>Order History &amp; Live Tracking</h2>
+            <span className="tag-mono">{orders.length} ORDER(S)</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {orders.length === 0 ? (
+              <div className="ed-panel" style={{ textAlign: 'center', padding: 32, color: 'var(--ink-soft)' }}>
+                No orders yet — once placed, live status streams straight here via SSE.
+              </div>
+            ) : (
+              orders.map((o) => (
+                <OrderEditorialCard
+                  key={o.id}
+                  order={o}
+                  live={liveOrderId === o.id}
+                  busy={busyAction}
+                  onTrack={(id) => setLiveOrderId(id)}
+                  onCancel={handleCancelOrder}
+                />
+              ))
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== EDITORIAL FOOTER ==================== */}
+      {cartCount > 0 && view !== 'cart' && (
+        <aside className="mini-cart-bar" role="region" aria-label="Cart summary">
+          <div className="flex-between">
+            <div style={{ fontSize: '0.96rem', fontWeight: 700 }}>
+              {cartCount} {cartCount === 1 ? 'item' : 'items'} &middot; &#8377;{cartSubtotal}
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.84rem', marginLeft: 10, opacity: 0.92 }}>
+                {freeDelLeft > 0 ? `Add \u20b9${freeDelLeft} for free delivery` : 'Free delivery unlocked!'}
+              </span>
+            </div>
+            <button type="button" className="pill-red pill-sm" onClick={() => setView('cart')}>
+              Preview Order &rarr;
+            </button>
+          </div>
+          <div className="mini-cart-meter" aria-hidden="true">
+            <div className="mini-cart-fill" style={{ width: `${freeDelPct}%` }} />
+          </div>
+        </aside>
+      )}
+
+      <footer className="ed-footer">
+        <div className="ed-footer-top">
+          <div>
+            <h4>Get something tasty in your chat, quick.</h4>
+            <form
+              className="inline-prompt-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendChat(footerDraft || 'show best veg dinner under 300', false);
+              }}
+            >
+              <input
+                value={footerDraft}
+                onChange={(e) => setFooterDraft(e.target.value)}
+                placeholder="Ask Genie anything…"
+              />
+              <button type="submit">Go →</button>
+            </form>
+          </div>
+          <div>
+            <h4>Order</h4>
+            <div className="ed-footer-list">
+              <button type="button" onClick={() => setView('menu')}>Browse Menu</button>
+              <button type="button" onClick={() => setView('chat')}>Genie Chat</button>
+              <button type="button" onClick={() => setView('cart')}>Your Bag</button>
+              <button type="button" onClick={() => setView('orders')}>Track Orders</button>
+            </div>
+          </div>
+          <div>
+            <h4>Safety</h4>
+            <div className="ed-footer-list">
+              <button type="button" onClick={() => setAdvOpen(true)}>Adversarial Lab</button>
+              <button type="button" onClick={() => runProofCard('injection_r007')}>Check R007</button>
+              <button type="button" onClick={() => runProofCard('allergen_egg_nonveg')}>Check D0114</button>
+              <button type="button" onClick={() => setAcctOpen(true)}>Eval Presets</button>
+            </div>
+          </div>
+          <div>
+            <h4>System</h4>
+            <div className="ed-footer-list">
+              <button type="button" onClick={copyMcpUrl}>Copy /mcp URL</button>
+              <button type="button" onClick={() => window.open('/healthz', '_blank')}>Healthz Status</button>
+            </div>
+          </div>
+          <div>
+            <h4>Filters</h4>
+            <div className="ed-footer-list">
+              <button type="button" onClick={() => applyFilterAndBrowse({ jain: true })}>Jain Friendly</button>
+              <button type="button" onClick={() => applyFilterAndBrowse({ maxTotal: '300' })}>Under ₹300</button>
+              <button type="button" onClick={() => applyFilterAndBrowse({ maxEta: '30' })}>Under 30 Min</button>
+            </div>
+          </div>
+        </div>
+        <div className="demo-disclaimer">Simulated demo checkout &mdash; no real orders are placed or payments charged.</div>
+      </footer>
+
+      {/* Mobile bottom bar */}
+      <nav className="ed-mobile-nav" aria-label="Mobile navigation">
+        <button type="button" className={view === 'chat' ? 'active' : ''} onClick={() => setView('chat')}>
+          <Sparkles size={16} /> Genie
+        </button>
+        <button type="button" className={view === 'menu' ? 'active' : ''} onClick={() => setView('menu')}>
+          <Compass size={16} /> Menu
+        </button>
+        <button type="button" className={view === 'cart' ? 'active' : ''} onClick={() => setView('cart')}>
+          <ShoppingBag size={16} /> Bag{cartCount > 0 ? ` (${cartCount})` : ''}
+        </button>
+        <button type="button" className={view === 'orders' ? 'active' : ''} onClick={() => setView('orders')}>
+          <Receipt size={16} /> Orders
+        </button>
+      </nav>
+
+      <AdversarialDrawer token={token ?? ''} open={advOpen} onClose={() => setAdvOpen(false)} />
+      <AccountDrawer
+        token={token}
+        profile={profile}
+        open={acctOpen}
+        onClose={() => setAcctOpen(false)}
+        onSwitchToken={handleSwitchToken}
+        onSaved={(p) => {
+          setProfile(p);
+          setBrowseCity(p.city);
+          if (token) api.getContext(token).then(setContext).catch(() => {});
+          showToast('Profile saved');
+        }}
+        onLogout={handleLogout}
+      />
+
+      {toast && (
+        <div role="status" aria-live="polite" className={`ed-toast ${toast.error ? 'error' : ''}`}>
+          <span>{toast.msg}</span>
+          <button type="button" style={{ background: 'none', border: 'none', color: '#fff', padding: 0 }} onClick={() => setToast(null)}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

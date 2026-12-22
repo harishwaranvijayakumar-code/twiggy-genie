@@ -1,4 +1,3 @@
-# render.yaml
 services:
   - type: web
     name: twiggy-genie
@@ -19,3 +18,15 @@ services:
         value: "20"
       - key: ALLOWED_ORIGINS
         value: "*"
+      - key: LLM_PROVIDER
+        value: auto
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: WEATHER_ENABLED
+        value: "true"

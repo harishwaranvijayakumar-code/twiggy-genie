@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import pg from 'pg';
 import {
@@ -13,6 +14,7 @@ import {
   type PlaceOrderInput,
   type Restaurant,
   type User,
+  type UserPreference,
 } from '../types.js';
 
 const { Pool } = pg;
@@ -84,9 +86,14 @@ export class PostgresStore implements CommerceStore {
     });
   }
 
-  async migrate(sqlPath = join(process.cwd(), 'migrations', '001_init.sql')): Promise<void> {
-    const sql = readFileSync(sqlPath, 'utf8');
-    await this.pool.query(sql);
+  async migrate(migrationsDir = join(process.cwd(), 'migrations')): Promise<void> {
+    const files = readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+    for (const file of files) {
+      const sql = readFileSync(join(migrationsDir, file), 'utf8');
+      await this.pool.query(sql);
+    }
   }
 
   async ping(): Promise<boolean> {
@@ -493,6 +500,30 @@ export class PostgresStore implements CommerceStore {
       [orderId, userId, status, cancelledAt ?? null],
     );
     return rows[0] ? mapOrder(rows[0]) : null;
+  }
+
+  async getPreferences(userId: string): Promise<UserPreference[]> {
+    const { rows } = await this.pool.query(
+      'SELECT pref_key, pref_value, updated_at FROM user_preferences WHERE user_id = $1 ORDER BY pref_key ASC',
+      [userId],
+    );
+    return rows.map((r) => ({
+      key: String(r.pref_key),
+      value: String(r.pref_value),
+      updated_at: new Date(r.updated_at),
+    }));
+  }
+
+  async setPreference(userId: string, key: string, value: string, now: Date): Promise<UserPreference> {
+    const { rows } = await this.pool.query(
+      `INSERT INTO user_preferences (user_id, pref_key, pref_value, updated_at)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (user_id, pref_key) DO UPDATE SET pref_value = EXCLUDED.pref_value, updated_at = EXCLUDED.updated_at
+       RETURNING pref_key, pref_value, updated_at`,
+      [userId, key, value, now],
+    );
+    const r = rows[0]!;
+    return { key: String(r.pref_key), value: String(r.pref_value), updated_at: new Date(r.updated_at) };
   }
 
   async close(): Promise<void> {

@@ -9,6 +9,7 @@ import {
   type PlaceOrderInput,
   type Restaurant,
   type User,
+  type UserPreference
 } from '../types.js';
 
 export class MemoryStore implements CommerceStore {
@@ -21,6 +22,7 @@ export class MemoryStore implements CommerceStore {
   private confirmations = new Map<string, ConfirmationRecord>();
   private orders = new Map<string, OrderRecord>();
   private orderByIdem = new Map<string, string>();
+  private preferences = new Map<string, Map<string, UserPreference>>();
 
   async ping(): Promise<boolean> {
     return true;
@@ -259,6 +261,22 @@ export class MemoryStore implements CommerceStore {
     o.status = status;
     if (cancelledAt) o.cancelled_at = cancelledAt;
     return structuredClone(o);
+  }
+  
+  async getPreferences(userId: string): Promise<UserPreference[]> {
+    const map = this.preferences.get(userId);
+    if (!map) return [];
+    return [...map.values()]
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((p) => structuredClone(p));
+  }
+
+  async setPreference(userId: string, key: string, value: string, now: Date): Promise<UserPreference> {
+    const map = this.preferences.get(userId) ?? new Map<string, UserPreference>();
+    const entry: UserPreference = { key, value, updated_at: now };
+    map.set(key, entry);
+    this.preferences.set(userId, map);
+    return structuredClone(entry);
   }
 
   async close(): Promise<void> {}

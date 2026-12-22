@@ -195,6 +195,12 @@ export interface PlaceOrderInput {
   };
 }
 
+export interface UserPreference {
+  key: string;
+  value: string;
+  updated_at: Date;
+}
+
 export interface CommerceStore {
   ping(): Promise<boolean>;
   seedCatalog(restaurants: Restaurant[], dishes: Dish[]): Promise<void>;
@@ -232,5 +238,7 @@ export interface CommerceStore {
   listOrdersByUser(userId: string): Promise<OrderRecord[]>;
   getOrderById(orderId: string, userId: string): Promise<OrderRecord | null>;
   updateOrderStatus(orderId: string, userId: string, status: OrderStatus, cancelledAt?: Date): Promise<OrderRecord | null>;
+  getPreferences(userId: string): Promise<UserPreference[]>;
+  setPreference(userId: string, key: string, value: string, now: Date): Promise<UserPreference>;
   close(): Promise<void>;
 }

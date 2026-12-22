@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { GenieAgent } from './agent.js';
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
 import { loadDataset } from './dataset.js';
@@ -27,11 +29,32 @@ async function main() {
     orderStepSeconds: cfg.ORDER_STEP_SECONDS,
   });
 
+  const agent = new GenieAgent(service, {
+    llm: {
+      mode: cfg.LLM_PROVIDER,
+      geminiApiKey: cfg.GEMINI_API_KEY,
+      geminiModel: cfg.GEMINI_MODEL,
+      groqApiKey: cfg.GROQ_API_KEY,
+      groqModel: cfg.GROQ_MODEL,
+      timeoutMs: cfg.LLM_TIMEOUT_MS,
+    },
+    maxSteps: cfg.MAX_AGENT_STEPS,
+    weatherEnabled: cfg.WEATHER_ENABLED,
+  });
+
   const allowedOrigins = cfg.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean);
-  const app = createApp(service, allowedOrigins);
+  const app = createApp(service, allowedOrigins, {
+    agent,
+    staticDir: resolve(cfg.STATIC_DIR),
+    weatherEnabled: cfg.WEATHER_ENABLED,
+    chatRateLimitPerMin: cfg.CHAT_RATE_LIMIT_PER_MIN,
+  });
+
   const server = app.listen(cfg.PORT, '0.0.0.0', () => {
+    const llm = agent.getProviderStatus();
     console.log(
-      `Twiggy Genie API (${cfg.DATA_MODE}) listening on http://localhost:${cfg.PORT} — seeded ${restaurants.length} restaurants, ${dishes.length} dishes`,
+      `Twiggy Genie (${cfg.DATA_MODE}) on http://localhost:${cfg.PORT} — ` +
+        `${restaurants.length} restaurants, ${dishes.length} dishes | LLM chain: [${llm.active_chain.join(' -> ') || 'degraded'}]`,
     );
   });
 

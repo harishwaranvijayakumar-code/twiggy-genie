@@ -842,4 +842,26 @@ export class CommerceService {
     const updated = await this.store.updateOrderStatus(orderId, user.id, 'CANCELLED', this.now());
     return this.presentOrder(updated!);
   }
+
+  async getPreferences(user: User) {
+    const prefs = await this.store.getPreferences(user.id);
+    return {
+      preferences: prefs.map((p) => ({
+        key: p.key,
+        value: p.value,
+        updated_at: p.updated_at.toISOString(),
+      })),
+    };
+  }
+
+  async setPreference(user: User, key: string, value: string) {
+    const k = key.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 40);
+    const v = value.trim().slice(0, 120);
+    if (!k || !v) {
+      throw new AppError({ status: 400, code: 'INVALID_PREFERENCE', message: 'Preference key and value are required.' });
+    }
+    const saved = await this.store.setPreference(user.id, k, v, this.now());
+    return { key: saved.key, value: saved.value, updated_at: saved.updated_at.toISOString() };
+  }
+
 }

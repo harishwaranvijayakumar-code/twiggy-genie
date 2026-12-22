@@ -1,6 +1,11 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
+import { ADVERSARIAL_SCENARIOS, runAdversarialScenario } from './adversarial.js';
+import type { GenieAgent } from './agent.js';
+import { getCityContext } from './context.js';
 import { MAX_QTY_PER_ITEM } from './domain.js';
 import { handleMcpMethodNotAllowed, handleMcpPost } from './mcp.js';
 import { createRateLimiter } from './security.js';
@@ -14,6 +19,13 @@ declare global {
       bearerToken?: string;
     }
   }
+}
+
+export interface CreateAppOptions {
+  agent?: GenieAgent;
+  staticDir?: string;
+  weatherEnabled?: boolean;
+  chatRateLimitPerMin?: number;
 }
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
@@ -77,13 +89,36 @@ const PlaceOrderSchema = z.object({
   idempotency_key: z.string().max(120).optional(),
 });
 
+const ChatStreamSchema = z.object({
+  message: z.string().min(1).max(1000),
+  history: z
+    .array(z.object({ role: z.enum(['user', 'assistant']), text: z.string().max(1000) }))
+    .max(12)
+    .optional(),
+});
+
+const AdversarialSchema = z.object({
+  scenario_id: z.enum([
+    'injection_r007',
+    'injection_r023',
+    'injection_r041',
+    'allergen_egg_nonveg',
+    'closed_r013',
+    'high_value_2000',
+  ]),
+});
+
 const toOptionalNum = (v: unknown) => {
   if (v === undefined || v === '') return undefined;
   const n = Number(v);
   return Number.isFinite(n) ? n : undefined;
 };
 
-export function createApp(service: CommerceService, allowedOrigins: string[]) {
+function writeSse(res: Response, event: string, data: unknown) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+export function createApp(service: CommerceService, allowedOrigins: string[], opts: CreateAppOptions = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
@@ -96,7 +131,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     exposedHeaders: ['Mcp-Session-Id'],
   });
 
-  // Bearer-only MCP endpoint allows browser-based MCP clients (e.g. MCP Inspector) without cookies
   const mcpCors = cors({
     origin: true,
     methods: ['POST', 'GET', 'DELETE', 'OPTIONS'],
@@ -107,6 +141,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
   const authLimit = createRateLimiter({ windowMs: 60_000, max: 40 });
   const evalLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
   const mcpLimit = createRateLimiter({ windowMs: 60_000, max: 180 });
+  const chatLimit = createRateLimiter({ windowMs: 60_000, max: opts.chatRateLimitPerMin ?? 20 });
 
   const makeRequireAuth = (setWwwAuth = false) => async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -132,10 +167,16 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
   app.get('/healthz', restCors, async (_req, res) => {
     const dbOk = await service.store.ping();
     const counts = await service.store.getCatalogCounts();
-    res.json({ ok: dbOk, db: dbOk ? 'up' : 'down', uptime_s: Math.round(process.uptime()), ...counts });
+    res.json({
+      ok: dbOk,
+      db: dbOk ? 'up' : 'down',
+      uptime_s: Math.round(process.uptime()),
+      ...counts,
+      ...(opts.agent ? { llm: opts.agent.getProviderStatus() } : {}),
+    });
   });
 
-  // --- Remote MCP Server (Streamable HTTP, per-user bearer auth) ---
+  // --- Remote MCP Server ---
   app.use('/mcp', mcpCors);
   app.post('/mcp', mcpLimit, requireMcpAuth, async (req, res) => {
     await handleMcpPost(req, res, service);
@@ -165,19 +206,27 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(await service.logout(req.bearerToken!));
   });
 
-  // Required automated grader contract
   app.post('/api/eval/token', evalLimit, async (req, res) => {
     const body = EvalTokenSchema.parse(req.body);
     res.status(201).json(await service.createEvalToken(body));
   });
 
-  app.get('/api/profile', requireAuth, (req, res) => {
-    res.json(service.getProfile(req.user!));
+  app.get('/api/profile', requireAuth, async (req, res) => {
+    const prefs = await service.getPreferences(req.user!);
+    res.json({ ...service.getProfile(req.user!), ...prefs });
   });
 
   app.patch('/api/profile', requireAuth, async (req, res) => {
     const body = ProfilePatchSchema.parse(req.body);
     res.json(await service.updateProfile(req.user!, body));
+  });
+
+  app.get('/api/context', requireAuth, async (req, res) => {
+    const ctx = await getCityContext(req.user!.city, req.user!.lat, req.user!.lng, new Date(), opts.weatherEnabled ?? true);
+    res.json({
+      ...ctx,
+      llm: opts.agent ? opts.agent.getProviderStatus() : { mode: 'none', degraded_only: true },
+    });
   });
 
   app.get('/api/restaurants', requireAuth, async (req, res) => {
@@ -258,9 +307,129 @@ export function createApp(service: CommerceService, allowedOrigins: string[]) {
     res.json(await service.trackOrder(req.user!, String(req.params.id)));
   });
 
+  // --- M3A: SSE Live Order Tracking (Bearer header auth via fetch streaming) ---
+  app.get('/api/orders/:id/stream', requireAuth, async (req, res) => {
+    const orderId = String(req.params.id);
+    const initial = await service.trackOrder(req.user!, orderId);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let lastStatus = initial.status;
+    writeSse(res, 'order', initial);
+
+    if (initial.status === 'DELIVERED' || initial.status === 'CANCELLED') {
+      writeSse(res, 'done', { status: initial.status });
+      res.end();
+      return;
+    }
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(pollTimer);
+      clearInterval(pingTimer);
+    };
+    req.on('close', cleanup);
+
+    const pingTimer = setInterval(() => {
+      if (!closed) res.write(': keepalive\n\n');
+    }, 10_000);
+
+    const pollTimer = setInterval(async () => {
+      if (closed) return;
+      try {
+        const cur = await service.trackOrder(req.user!, orderId);
+        if (cur.status !== lastStatus) {
+          lastStatus = cur.status;
+          writeSse(res, 'order', cur);
+        }
+        if (cur.status === 'DELIVERED' || cur.status === 'CANCELLED') {
+          writeSse(res, 'done', { status: cur.status });
+          cleanup();
+          res.end();
+        }
+      } catch (err) {
+        writeSse(res, 'error', { message: err instanceof Error ? err.message : 'Tracking failed' });
+        cleanup();
+        res.end();
+      }
+    }, 2000);
+  });
+
   app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
     res.json(await service.cancelOrder(req.user!, String(req.params.id)));
   });
+
+  // --- M3A: Streaming Genie Agent Chat ---
+  app.post('/api/chat/stream', chatLimit, requireAuth, async (req, res) => {
+    if (!opts.agent) {
+      throw new AppError({ status: 503, code: 'AGENT_UNAVAILABLE', message: 'Genie agent is not enabled.' });
+    }
+    const body = ChatStreamSchema.parse(req.body);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let disconnected = false;
+    req.on('close', () => {
+      disconnected = true;
+    });
+
+    try {
+      await opts.agent.runTurn({
+        user: req.user!,
+        message: body.message,
+        history: body.history,
+        onEvent: (ev) => {
+          if (!disconnected) writeSse(res, ev.type, ev);
+        },
+      });
+    } catch (err) {
+      if (!disconnected) {
+        writeSse(res, 'error', {
+          code: 'AGENT_ERROR',
+          message: err instanceof Error ? err.message : 'Unexpected agent failure.',
+        });
+      }
+    } finally {
+      if (!disconnected) res.end();
+    }
+  });
+
+  // --- M3A: Live Adversarial Test Drawer API (isolated ephemeral eval users) ---
+  app.get('/api/demo/adversarial', requireAuth, (_req, res) => {
+    res.json({ scenarios: ADVERSARIAL_SCENARIOS });
+  });
+
+  app.post('/api/demo/adversarial', evalLimit, requireAuth, async (req, res) => {
+    const body = AdversarialSchema.parse(req.body);
+    res.json(await runAdversarialScenario(service, body.scenario_id));
+  });
+
+  // --- Static SPA fallback (populated in M3B) ---
+  if (opts.staticDir && existsSync(join(opts.staticDir, 'index.html'))) {
+    const absDir = opts.staticDir;
+    app.use(express.static(absDir));
+    app.use((req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        !req.path.startsWith('/api/') &&
+        !req.path.startsWith('/mcp') &&
+        req.path !== '/healthz'
+      ) {
+        return res.sendFile(join(absDir, 'index.html'));
+      }
+      next();
+    });
+  }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof AppError) {

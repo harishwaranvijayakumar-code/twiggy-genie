@@ -237,7 +237,7 @@ export function CartEditorialCard({
             {cart?.restaurant?.name ?? 'Active Bag'}
           </strong>
           {cart?.restaurant?.id && (
-            <span className="tag-mono" style={{ marginLeft: 8 }}>{cart.restaurant.id}</span>
+            <span className="tag-mono judge-only" style={{ marginLeft: 8 }}>{cart.restaurant.id}</span>
           )}
         </div>
         {onClear && (
@@ -254,7 +254,7 @@ export function CartEditorialCard({
           <div key={id} className="dish-line" style={{ alignItems: 'center' }}>
             <div>
               <strong style={{ fontSize: '1.05rem' }}>{it.name}</strong>{' '}
-              <span className="tag-mono">{id}</span>
+              <span className="tag-mono judge-only">{id}</span>
               <div style={{ fontFamily: 'var(--font-mono)', fontSize: '1.04rem', color: 'var(--ink-soft)', marginTop: 2 }}>
                 ₹{it.unit_price} × {qty} = ₹{it.line_total}
               </div>
@@ -368,7 +368,7 @@ export function OrderEditorialCard({
         <div>
           <strong style={{ fontSize: '1.24rem', textTransform: 'uppercase' }}>Order {order.id}</strong>
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '1.04rem', color: 'var(--ink-soft)' }}>
-            {order.restaurant_id} · ₹{order.total} · ETA {order.eta_minutes}m
+            <span className="judge-only">{order.restaurant_id} · </span>₹{order.total} · ETA {order.eta_minutes}m
           </div>
         </div>
         <div className="flex-wrap">

@@ -319,26 +319,26 @@ export function PreviewEditorialCard({
         </div>
       )}
       <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.96rem', color: 'var(--ink-soft)', marginTop: 4 }}>
-        <span className="judge-only">STAGE {stageNum} &middot; </span>ETA {preview?.eta_minutes} MIN &middot; {preview?.delivery_address}
+        <span className="judge-only">STAGE {stageNum} · </span>ETA {preview?.eta_minutes} MIN · {preview?.delivery_address}
       </div>
       <WarningsBlock warnings={preview?.warnings} />
       <FeeBreakdown data={preview} />
       {needsStage2 ? (
         <div>
           <div className="notice-bar amber">
-            Safety lock triggered above &#8377;2,000. Double-check quantities and final total before placing.
+            Safety lock triggered above ₹2,000. Double-check quantities and final total before placing.
           </div>
           <button type="button" className="pill-ink" style={{ width: '100%', padding: 11 }} disabled={busy} onClick={() => onReconfirmHighValue(preview.confirmation_id)}>
-            {busy ? 'Re-confirming...' : 'Looks Right - Re-confirm Order (> \u20b92,000) \u2192'}
+            {busy ? 'Re-confirming...' : 'Looks Right - Re-confirm Order (> ₹2,000) →'}
           </button>
         </div>
       ) : (
         <button type="button" className="pill-red" style={{ width: '100%', padding: 11 }} disabled={busy} onClick={() => onPlaceOrder(preview.confirmation_id)}>
-          {busy ? 'Placing order...' : `Confirm & Place Order (\u20b9${preview?.total})`}
+          {busy ? 'Placing order...' : `Confirm & Place Order (₹${preview?.total})`}
         </button>
       )}
       <div style={{ textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: 'var(--ink-soft)', marginTop: 8 }}>
-        Simulated demo checkout &mdash; no real payment charged.
+        Simulated demo checkout — no real payment charged.
       </div>
     </div>
   );
@@ -395,7 +395,13 @@ export function OrderEditorialCard({
 
       {Array.isArray(order.items) && (
         <div style={{ fontSize: '1.05rem', color: 'var(--ink-soft)', marginBottom: 10 }}>
-          {order.items.map((it: any) => `${it.quantity}× ${it.name} (${it.dish_id})`).join(', ')}
+          {order.items.map((it: any, i: number) => (
+            <span key={`${it.dish_id}_${i}`}>
+              {i > 0 && ', '}
+              {it.quantity}× {it.name}
+              {it.dish_id && <span className="judge-only"> ({it.dish_id})</span>}
+            </span>
+          ))}
         </div>
       )}
 
@@ -424,7 +430,7 @@ export function PolicyBlockEditorial({ block }: { block: any }) {
   return (
     <div className="notice-bar red">
       <div className="flex-wrap" style={{ marginBottom: 3 }}>
-        <ShieldAlert size="{13}"/>
+        <ShieldAlert size={13} />
         <strong>GUARDRAIL BLOCK: {code}</strong>
         {block?.tool && <span className="tag-mono judge-only">{block.tool}</span>}
       </div>
@@ -432,11 +438,11 @@ export function PolicyBlockEditorial({ block }: { block: any }) {
       <div className="policy-actions">
         {isConfirm ? (
           <button type="button" className="pill-ink pill-sm" onClick={() => goHash('#cart')}>
-            Open Bag &amp; Review &rarr;
+            Open Bag &amp; Review →
           </button>
         ) : (
           <button type="button" className="pill-ink pill-sm" onClick={() => goHash('#menu')}>
-            {isClosed ? 'Browse Open Kitchens \u2192' : 'Browse Safe Menu \u2192'}
+            {isClosed ? 'Browse Open Kitchens →' : 'Browse Safe Menu →'}
           </button>
         )}
         {isAllergenOrDiet && (

@@ -14,7 +14,11 @@
     "test": "tsx --test tests/*.test.ts",
     "smoke:mcp": "tsx scripts/mcp-smoke.ts",
     "dev:web": "npm --prefix web run dev",
-    "build:web": "npm --prefix web run build"
+    "build:web": "npm --prefix web run build",
+    "typecheck:web": "npm --prefix web exec tsc -- --noEmit",
+    "eval:mcp": "tsx evals/run-eval.ts --mode=mcp",
+    "eval:agent": "tsx evals/run-eval.ts --mode=agent",
+    "eval:all": "tsx evals/run-eval.ts --mode=all"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

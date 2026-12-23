@@ -551,6 +551,7 @@ export class GenieAgent {
             : err instanceof Error
               ? err.message
               : 'LLM unavailable';
+        console.warn(`[agent] degraded fallback triggered: ${reason.slice(0, 300)}`);
         const reply = await this.runDegradedFallback(params.user, params.message, reason, emit, cards);
         this.emitTextChunks(reply, emit);
         const done: Extract<AgentStreamEvent, { type: 'done' }> = {

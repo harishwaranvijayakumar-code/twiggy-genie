@@ -28,9 +28,9 @@ const EnvSchema = z.object({
 
   LLM_PROVIDER: z.enum(['auto', 'gemini', 'groq', 'none']).default('auto'),
   GEMINI_API_KEY: optionalNonEmpty,
-  GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
   GROQ_API_KEY: optionalNonEmpty,
-  GROQ_MODEL: z.string().default('llama-3.3-70b-versatile'),
+  GROQ_MODEL: z.string().default('openai/gpt-oss-120b'),
   LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
   MAX_AGENT_STEPS: z.coerce.number().int().min(1).max(12).default(7),
   CHAT_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(20),

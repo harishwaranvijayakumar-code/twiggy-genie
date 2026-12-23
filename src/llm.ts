@@ -331,7 +331,9 @@ export async function runLlmStepWithFailover(params: {
     } catch (err) {
       const status = (err as { status?: number })?.status;
       const reason = err instanceof Error ? err.message : String(err);
-      attempts.push({ provider: p.provider, status, reason });
+      console.warn(
+        `[llm] step=${params.stepIdx} provider=${p.provider} model=${p.model} failed status=${status ?? 'none'} reason=${reason.slice(0, 300)}`,
+      );
     }
   }
   throw new LlmExhaustedError(attempts);

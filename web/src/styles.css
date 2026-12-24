@@ -2199,3 +2199,25 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
 .v27-stat strong {
   font-size: 1.05rem;
 }
+
+/* ==================== V2.8 SLOTS & ORDER FILTERS ==================== */
+.v28-slot-row,
+.v28-order-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.v28-slot-row {
+  padding-top: 8px;
+  border-top: 1px dashed var(--ink);
+}
+
+.v28-order-filters {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper, #fff);
+}

@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
+  Shuffle,
   Sparkles,
   Store,
   Tag,
@@ -190,6 +191,20 @@ export default function App() {
     if (orderNote) localStorage.setItem('twg_order_note', orderNote);
     else localStorage.removeItem('twg_order_note');
   }, [orderNote]);
+
+  // V2.8 Address / Delivery Slot Picker & Orders Filter
+  const [deliveryLabel, setDeliveryLabel] = useState<string>(() => localStorage.getItem('twg_addr_label') || 'Home');
+  const [deliverySlot, setDeliverySlot] = useState<string>(() => localStorage.getItem('twg_del_slot') || 'ASAP');
+  const [orderStatusFilter, setOrderStatusFilter] = useState<'all' | 'active' | 'delivered' | 'cancelled'>('all');
+  const [orderSearch, setOrderSearch] = useState('');
+
+  useEffect(() => {
+    localStorage.setItem('twg_addr_label', deliveryLabel);
+  }, [deliveryLabel]);
+
+  useEffect(() => {
+    localStorage.setItem('twg_del_slot', deliverySlot);
+  }, [deliverySlot]);
 
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
@@ -579,6 +594,39 @@ export default function App() {
     showToast(`Exported ${orders.length} order(s) to CSV!`);
   };
 
+  const handleSurpriseMe = async () => {
+    const t = await ensureToken();
+    if (!t) return;
+    const pool: ShelfItem[] = [...bestSellers, ...spicyPicks];
+    if (pool.length === 0 && restaurants.length > 0) {
+      const randRest = restaurants[Math.floor(Math.random() * restaurants.length)];
+      setBusyAction(true);
+      try {
+        const m = await api.getMenu(t, randRest.id, true);
+        const eligible = (m?.dishes ?? []).filter((d: any) => d.eligible);
+        if (eligible.length > 0) {
+          const pick = eligible[Math.floor(Math.random() * eligible.length)];
+          await handleAddDish(pick.id);
+          showToast(`Surprise pick: ${pick.name} (${randRest.name}) added to bag!`);
+          setView('cart');
+          return;
+        }
+      } catch {
+        /* fallback toast below */
+      } finally {
+        setBusyAction(false);
+      }
+    }
+    if (pool.length === 0) {
+      showToast('Load a city menu first, then hit Surprise Me!', true);
+      return;
+    }
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    await handleAddDish(pick.dish.id);
+    showToast(`Surprise pick: ${pick.dish.name} (${pick.restaurant.name}) added to bag!`);
+    setView('cart');
+  };
+
   const openMenu = async (restaurantId: string, safe = safeOnly) => {
     const t = await ensureToken();
     if (!t) return;
@@ -878,10 +926,29 @@ export default function App() {
     (r) => r?.outcome === 'BLOCKED' || r?.outcome === 'QUARANTINED',
   ).length;
 
+  // V2.8 Filtered Orders
+  const filteredOrders = orders.filter((o) => {
+    const st = String(o?.status ?? '').toLowerCase();
+    const matchesStatus =
+      orderStatusFilter === 'all' ||
+      (orderStatusFilter === 'cancelled' && st.includes('cancel')) ||
+      (orderStatusFilter === 'delivered' && st.includes('deliver')) ||
+      (orderStatusFilter === 'active' && !st.includes('cancel') && !st.includes('deliver'));
+    if (!matchesStatus) return false;
+    const q = orderSearch.trim().toLowerCase();
+    if (!q) return true;
+    const idMatch = String(o?.id ?? '').toLowerCase().includes(q);
+    const itemMatch = Array.isArray(o?.items) && o.items.some((it: any) =>
+      String(it?.name ?? it?.dish_id ?? '').toLowerCase().includes(q),
+    );
+    return idMatch || itemMatch;
+  });
+
   const handleCopySplitSummary = async () => {
     const items = Array.isArray(cart?.items) ? cart.items : [];
     const lines = [
       `Twiggy Genie Order Split (${teamSize} ${teamSize === 1 ? 'person' : 'people'})`,
+      `Delivery: ${deliveryLabel} (${deliverySlot})`,
       ...items.map((it: any) => `- ${it.quantity}x ${it.name || it.dish_id}`),
       `Subtotal: Rs.${cartSubtotal} | GST (5%): Rs.${simGst} | Delivery: Rs.${simDelivery}${effectiveTip > 0 ? ` | Tip: Rs.${effectiveTip}` : ''}`,
       ...(promoDiscount > 0 ? [`Coupon (${appliedCoupon}): -Rs.${promoDiscount}`] : []),
@@ -907,6 +974,7 @@ export default function App() {
       <style>body{font-family:monospace;padding:24px;max-width:380px;margin:auto}h2{margin:0 0 8px}table{width:100%;border-collapse:collapse;margin:12px 0}td{padding:4px 0;border-bottom:1px dashed #999}.tot{font-weight:bold;font-size:1.1em;border-top:2px solid #000;padding-top:8px}</style>
       </head><body>
       <h2>Twiggy Genie</h2><div>Simulated Demo Receipt</div>
+      <div>Deliver to: <strong>${deliveryLabel}</strong> &middot; Slot: ${deliverySlot}</div>
       <table>${rows}</table>
       <div>Subtotal: Rs.${cartSubtotal}</div>
       <div>GST (5%): Rs.${simGst}</div>
@@ -1327,6 +1395,9 @@ export default function App() {
                 </button>
                 <button type="button" className="quick-chip" onClick={() => setAcctOpen(true)}>
                   Switch City / Diet
+                </button>
+                <button type="button" className="quick-chip" onClick={handleSurpriseMe}>
+                  <Shuffle size={12} style={{ verticalAlign: -2, marginRight: 4 }} /> Surprise Me
                 </button>
               </div>
             </div>
@@ -1860,7 +1931,12 @@ export default function App() {
         <main className="view-shell">
           <div className="ed-section-head" style={{ marginBottom: 14 }}>
             <h2>Browse 120 Kitchens</h2>
-            <span className="tag-mono green">ZERO-LLM DIRECT DB</span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <button type="button" className="pill-red pill-sm" disabled={busyAction} onClick={handleSurpriseMe}>
+                <Shuffle size={13} /> Surprise Me
+              </button>
+              <span className="tag-mono green">ZERO-LLM DIRECT DB</span>
+            </div>
           </div>
 
           {/* V2.7 Saved Favourites Quick-Bag Strip */}
@@ -2083,7 +2159,7 @@ export default function App() {
             )}
           </div>
 
-          {/* V2.6 + V2.7 Promo Simulator, Tip/Note, Order Split & Receipt Export */}
+          {/* V2.6 + V2.7 + V2.8 Promo Simulator, Tip/Note, Address/Slot, Order Split & Receipt Export */}
           <div className="v26-cart-tools">
             <div className="v26-coupon-row">
               <div className="v26-coupon-input-wrap">
@@ -2126,6 +2202,36 @@ export default function App() {
                 placeholder="Kitchen / delivery note (e.g. less spicy, no cutlery)"
                 maxLength={120}
               />
+            </div>
+
+            {/* V2.8 Delivery Address & Slot Picker */}
+            <div className="v28-slot-row">
+              <div className="v27-tip-group">
+                <span className="v27-label">Deliver to:</span>
+                {['Home', 'Office', 'Hostel'].map((lbl) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    className={`v27-tip-pill ${deliveryLabel === lbl ? 'active' : ''}`}
+                    onClick={() => setDeliveryLabel(lbl)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <div className="v27-tip-group">
+                <span className="v27-label">Slot:</span>
+                {['ASAP', 'In 30m', 'In 60m', 'Dinner 8 PM'].map((slot) => (
+                  <button
+                    key={slot}
+                    type="button"
+                    className={`v27-tip-pill ${deliverySlot === slot ? 'active' : ''}`}
+                    onClick={() => setDeliverySlot(slot)}
+                  >
+                    {slot}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {cartCount > 0 && (
@@ -2200,13 +2306,37 @@ export default function App() {
             </button>
           </div>
 
+          {/* V2.8 Order Status Filter & Search Bar */}
+          <div className="v28-order-filters">
+            <div className="v27-tip-group">
+              {(['all', 'active', 'delivered', 'cancelled'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  className={`v27-tip-pill ${orderStatusFilter === st ? 'active' : ''}`}
+                  onClick={() => setOrderStatusFilter(st)}
+                >
+                  {st.charAt(0).toUpperCase() + st.slice(1)}
+                </button>
+              ))}
+            </div>
+            <input
+              className="v27-note-input"
+              value={orderSearch}
+              onChange={(e) => setOrderSearch(e.target.value)}
+              placeholder="Search order ID or dish name…"
+            />
+          </div>
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {orders.length === 0 ? (
+            {filteredOrders.length === 0 ? (
               <div className="ed-panel" style={{ textAlign: 'center', padding: 32, color: 'var(--ink-soft)' }}>
-                No orders yet — once placed, live status streams straight here via SSE.
+                {orders.length === 0
+                  ? 'No orders yet — once placed, live status streams straight here via SSE.'
+                  : 'No orders match the current filter/search.'}
               </div>
             ) : (
-              orders.map((o) => (
+              filteredOrders.map((o) => (
                 <div key={o.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <OrderEditorialCard
                     order={o}

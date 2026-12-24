@@ -8,9 +8,12 @@ import {
   Compass,
   Copy,
   Flame,
+  Heart,
   Mic,
   MicOff,
+  Printer,
   Receipt,
+  RotateCcw,
   Search,
   Send,
   Share2,
@@ -19,6 +22,7 @@ import {
   ShoppingBag,
   Sparkles,
   Store,
+  Tag,
   User,
   Users,
   X,
@@ -153,6 +157,26 @@ export default function App() {
     localStorage.setItem('twg_team_size', String(teamSize));
   }, [teamSize]);
 
+  // V2.6 Promo / Coupon Simulator
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<string>(() => localStorage.getItem('twg_coupon') || '');
+
+  useEffect(() => {
+    if (appliedCoupon) localStorage.setItem('twg_coupon', appliedCoupon);
+    else localStorage.removeItem('twg_coupon');
+  }, [appliedCoupon]);
+
+  // V2.6 Saved Favourites
+  const [favDishes, setFavDishes] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('twg_favs');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -164,6 +188,27 @@ export default function App() {
     setToast({ msg, error });
     window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
   }, []);
+
+  const toggleFav = (dishId: string) => {
+    setFavDishes((prev) => {
+      const next = prev.includes(dishId) ? prev.filter((id) => id !== dishId) : [...prev, dishId];
+      try { localStorage.setItem('twg_favs', JSON.stringify(next)); } catch {}
+      showToast(next.includes(dishId) ? `Saved ${dishId} to favourites` : `Removed ${dishId} from favourites`);
+      return next;
+    });
+  };
+
+  const handleApplyCoupon = () => {
+    const code = couponInput.trim().toUpperCase();
+    if (!code) return;
+    if (['GENIE50', 'FREEDEL', 'TEAM15'].includes(code)) {
+      setAppliedCoupon(code);
+      setCouponInput('');
+      showToast(`Applied coupon ${code}!`);
+    } else {
+      showToast('Invalid code. Try GENIE50, FREEDEL, or TEAM15.', true);
+    }
+  };
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -434,6 +479,38 @@ export default function App() {
       showToast(`Imported ${added}/${sharedGroupItems.length}. Blocked by guardrails: ${blocked.join(', ')}`, true);
     } else {
       showToast(`Imported all ${added} dish${added === 1 ? '' : 'es'} from group order!`);
+    }
+  };
+
+  const handleReorder = async (order: any) => {
+    const t = await ensureToken();
+    if (!t) return;
+    const items: any[] = Array.isArray(order?.items) ? order.items : [];
+    if (items.length === 0) {
+      showToast('No items found in this order to reorder.', true);
+      return;
+    }
+    setBusyAction(true);
+    let added = 0;
+    const blocked: string[] = [];
+    for (const it of items) {
+      const id = String(it?.dish_id ?? it?.id ?? '');
+      const qty = Math.max(1, Number(it?.quantity ?? 1));
+      if (!id) continue;
+      try {
+        const next = await api.addToCart(t, id, qty);
+        setCart(next);
+        added++;
+      } catch (e) {
+        blocked.push(`${id} (${e instanceof Error ? e.message : 'blocked'})`);
+      }
+    }
+    setBusyAction(false);
+    setView('cart');
+    if (blocked.length > 0) {
+      showToast(`Reordered ${added}/${items.length}. Blocked: ${blocked.join(', ')}`, true);
+    } else {
+      showToast(`Reordered ${added} dish${added === 1 ? '' : 'es'} into your bag!`);
     }
   };
 
@@ -713,6 +790,60 @@ export default function App() {
   const totalBudget = parsedCap * teamSize;
   const budgetPct = totalBudget > 0 ? Math.min(100, Math.round((cartSubtotal / totalBudget) * 100)) : 0;
   const budgetDiff = totalBudget > 0 ? totalBudget - cartSubtotal : 0;
+
+  // V2.6 Promo math & Order Split (local simulation before server preview)
+  const simDelivery = cartSubtotal >= 499 || cartSubtotal === 0 ? 0 : 30;
+  const promoDiscount = (() => {
+    if (!appliedCoupon || cartSubtotal === 0) return 0;
+    if (appliedCoupon === 'GENIE50') return cartSubtotal >= 299 ? 50 : 0;
+    if (appliedCoupon === 'FREEDEL') return simDelivery;
+    if (appliedCoupon === 'TEAM15') return Math.min(250, Math.round(cartSubtotal * 0.15));
+    return 0;
+  })();
+  const simGst = Math.round(cartSubtotal * 0.05);
+  const simFinalTotal = Math.max(0, cartSubtotal + simGst + simDelivery - promoDiscount);
+  const perPersonSplit = teamSize > 0 ? Math.ceil(simFinalTotal / teamSize) : simFinalTotal;
+
+  const handleCopySplitSummary = async () => {
+    const items = Array.isArray(cart?.items) ? cart.items : [];
+    const lines = [
+      `Twiggy Genie Order Split (${teamSize} ${teamSize === 1 ? 'person' : 'people'})`,
+      ...items.map((it: any) => `- ${it.quantity}x ${it.name || it.dish_id}`),
+      `Subtotal: Rs.${cartSubtotal} | GST (5%): Rs.${simGst} | Delivery: Rs.${simDelivery}`,
+      ...(promoDiscount > 0 ? [`Coupon (${appliedCoupon}): -Rs.${promoDiscount}`] : []),
+      `Final Total: Rs.${simFinalTotal} (~Rs.${perPersonSplit}/person)`,
+    ];
+    await navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
+    showToast('Split summary copied to clipboard!');
+  };
+
+  const handlePrintReceipt = () => {
+    const win = window.open('', '_blank', 'width=480,height=640');
+    if (!win) {
+      showToast('Pop-up blocked — allow pop-ups to print receipt.', true);
+      return;
+    }
+    const items = Array.isArray(cart?.items) ? cart.items : [];
+    const rows = items
+      .map((it: any) => `<tr><td>${it.quantity}x ${it.name || it.dish_id}</td><td style="text-align:right">Rs.${Number(it.price ?? 0) * Number(it.quantity ?? 1)}</td></tr>`)
+      .join('');
+    win.document.write(`
+      <html><head><title>Twiggy Genie Receipt</title>
+      <style>body{font-family:monospace;padding:24px;max-width:380px;margin:auto}h2{margin:0 0 8px}table{width:100%;border-collapse:collapse;margin:12px 0}td{padding:4px 0;border-bottom:1px dashed #999}.tot{font-weight:bold;font-size:1.1em;border-top:2px solid #000;padding-top:8px}</style>
+      </head><body>
+      <h2>Twiggy Genie</h2><div>Simulated Demo Receipt</div>
+      <table>${rows}</table>
+      <div>Subtotal: Rs.${cartSubtotal}</div>
+      <div>GST (5%): Rs.${simGst}</div>
+      <div>Delivery: Rs.${simDelivery}</div>
+      ${promoDiscount > 0 ? `<div>Coupon (${appliedCoupon}): -Rs.${promoDiscount}</div>` : ''}
+      <div class="tot">Total: Rs.${simFinalTotal} (${teamSize}x ~Rs.${perPersonSplit})</div>
+      </body></html>
+    `);
+    win.document.close();
+    win.focus();
+    win.print();
+  };
 
   useEffect(() => {
     localStorage.setItem('twg_view_mode', judgeMode ? 'judge' : 'user');
@@ -1289,6 +1420,14 @@ export default function App() {
                       <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
                         Menu
                       </button>
+                      <button
+                        type="button"
+                        className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`}
+                        onClick={() => toggleFav(item.dish.id)}
+                        aria-label={favDishes.includes(item.dish.id) ? 'Remove from favourites' : 'Save to favourites'}
+                      >
+                        <Heart size={14} fill={favDishes.includes(item.dish.id) ? 'currentColor' : 'none'} />
+                      </button>
                     </div>
                   </article>
                 ) : (
@@ -1334,6 +1473,14 @@ export default function App() {
                       </button>
                       <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
                         Menu
+                      </button>
+                      <button
+                        type="button"
+                        className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`}
+                        onClick={() => toggleFav(item.dish.id)}
+                        aria-label={favDishes.includes(item.dish.id) ? 'Remove from favourites' : 'Save to favourites'}
+                      >
+                        <Heart size={14} fill={favDishes.includes(item.dish.id) ? 'currentColor' : 'none'} />
                       </button>
                     </div>
                   </article>
@@ -1832,6 +1979,46 @@ export default function App() {
             )}
           </div>
 
+          {/* V2.6 Promo / Coupon Simulator + Order Split & Receipt Export */}
+          <div className="v26-cart-tools">
+            <div className="v26-coupon-row">
+              <div className="v26-coupon-input-wrap">
+                <Tag size={14} />
+                <input
+                  value={couponInput}
+                  onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                  placeholder="Promo: GENIE50, FREEDEL, TEAM15"
+                />
+              </div>
+              <button type="button" className="pill-ink pill-sm" onClick={handleApplyCoupon}>
+                Apply
+              </button>
+              {appliedCoupon && (
+                <button type="button" className="pill-outline pill-sm" onClick={() => setAppliedCoupon('')}>
+                  Remove {appliedCoupon}
+                </button>
+              )}
+            </div>
+
+            {cartCount > 0 && (
+              <div className="v26-split-bar">
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.84rem' }}>
+                  <strong>Est. ₹{simFinalTotal}</strong>
+                  {promoDiscount > 0 && <span className="v26-discount-tag"> (-₹{promoDiscount} {appliedCoupon})</span>}
+                  <span> · ~₹{perPersonSplit}/person ({teamSize})</span>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="pill-outline pill-sm" onClick={handleCopySplitSummary}>
+                    <Copy size={13} /> Copy Split
+                  </button>
+                  <button type="button" className="pill-outline pill-sm" onClick={handlePrintReceipt}>
+                    <Printer size={13} /> Receipt
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <CartEditorialCard
               cart={cart}
@@ -1867,14 +2054,25 @@ export default function App() {
               </div>
             ) : (
               orders.map((o) => (
-                <OrderEditorialCard
-                  key={o.id}
-                  order={o}
-                  live={liveOrderId === o.id}
-                  busy={busyAction}
-                  onTrack={(id) => setLiveOrderId(id)}
-                  onCancel={handleCancelOrder}
-                />
+                <div key={o.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <OrderEditorialCard
+                    order={o}
+                    live={liveOrderId === o.id}
+                    busy={busyAction}
+                    onTrack={(id) => setLiveOrderId(id)}
+                    onCancel={handleCancelOrder}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="pill-outline pill-sm"
+                      disabled={busyAction}
+                      onClick={() => handleReorder(o)}
+                    >
+                      <RotateCcw size={13} /> Reorder All (Guardrail-Checked)
+                    </button>
+                  </div>
+                </div>
               ))
             )}
           </div>

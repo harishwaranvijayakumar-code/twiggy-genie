@@ -2034,3 +2034,72 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
 .budget-meter-fill.over {
   background: var(--red);
 }
+
+/* ==================== V2.6 COUPONS, SPLIT, RECEIPT & FAVS ==================== */
+.v26-cart-tools {
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper, #fff);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v26-coupon-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.v26-coupon-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1.5px solid var(--ink);
+  padding: 5px 10px;
+  flex: 1;
+  min-width: 200px;
+}
+
+.v26-coupon-input-wrap input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+  width: 100%;
+}
+
+.v26-split-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--ink);
+}
+
+.v26-discount-tag {
+  color: #16a34a;
+  font-weight: 700;
+}
+
+.shelf-fav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  border: 1.5px solid var(--ink);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.shelf-fav-btn.active {
+  color: var(--red);
+  border-color: var(--red);
+}

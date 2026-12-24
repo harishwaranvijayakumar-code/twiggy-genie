@@ -2,8 +2,10 @@ import { Moon, Sun } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Clock,
   Compass,
   Copy,
@@ -23,6 +25,7 @@ import {
   ShoppingBag,
   Shuffle,
   Sparkles,
+  Star,
   Store,
   Tag,
   User,
@@ -206,6 +209,19 @@ export default function App() {
     localStorage.setItem('twg_del_slot', deliverySlot);
   }, [deliverySlot]);
 
+  // V2.9 Order Ratings & Quick Feedback, Demo Walkthrough Drawer
+  const [orderRatings, setOrderRatings] = useState<Record<string, { stars: number; tags: string[] }>>(() => {
+    try {
+      const raw = localStorage.getItem('twg_order_ratings');
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
+  const [demoOpen, setDemoOpen] = useState(false);
+  const [demoDone, setDemoDone] = useState<Record<string, boolean>>({});
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -217,6 +233,26 @@ export default function App() {
     setToast({ msg, error });
     window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
   }, []);
+
+  const updateOrderRating = (orderId: string, stars: number) => {
+    setOrderRatings((prev) => {
+      const cur = prev[orderId] ?? { stars: 0, tags: [] };
+      const next = { ...prev, [orderId]: { ...cur, stars } };
+      try { localStorage.setItem('twg_order_ratings', JSON.stringify(next)); } catch {}
+      return next;
+    });
+    showToast(`Rated ${orderId}: ${stars}/5 stars`);
+  };
+
+  const toggleOrderFeedbackTag = (orderId: string, tag: string) => {
+    setOrderRatings((prev) => {
+      const cur = prev[orderId] ?? { stars: 0, tags: [] };
+      const tags = cur.tags.includes(tag) ? cur.tags.filter((t) => t !== tag) : [...cur.tags, tag];
+      const next = { ...prev, [orderId]: { ...cur, tags } };
+      try { localStorage.setItem('twg_order_ratings', JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
 
   const toggleFav = (dishId: string) => {
     setFavDishes((prev) => {
@@ -1014,6 +1050,7 @@ export default function App() {
       if (e.key === 'Escape') {
         setAcctOpen(false);
         setAdvOpen(false);
+        setDemoOpen(false);
         return;
       }
       if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
@@ -1286,6 +1323,9 @@ export default function App() {
             </button>
             <button type="button" className="ed-nav-link" onClick={() => setAdvOpen(true)}>
               Safety
+            </button>
+            <button type="button" className="ed-nav-link" onClick={() => setDemoOpen(true)}>
+              Demo
             </button>
           </nav>
 
@@ -2040,6 +2080,23 @@ export default function App() {
             )}
             {menu && (
               <div className="sticky-menu">
+                {Array.isArray(menu.dishes) && (() => {
+                  const totalDishes = menu.dishes.length;
+                  const blockedCount = menu.dishes.filter((d: any) => d.eligible === false).length;
+                  const hasProfileFilter = Boolean(profile && (profile.diet || profile.allergens.length > 0));
+                  return (
+                    <div className="v29-menu-shield-bar">
+                      <ShieldCheck size={14} />
+                      <span>
+                        {blockedCount > 0
+                          ? `${blockedCount} of ${totalDishes} dishes flagged/blocked by your profile`
+                          : hasProfileFilter
+                            ? `All ${totalDishes} dishes pass your ${profile?.diet} & allergen filters`
+                            : `${totalDishes} dishes shown (no active allergen blocks)`}
+                      </span>
+                    </div>
+                  );
+                })()}
                 <MenuEditorialCard
                   menu={menu}
                   safeOnly={safeOnly}
@@ -2345,7 +2402,40 @@ export default function App() {
                     onTrack={(id) => setLiveOrderId(id)}
                     onCancel={handleCancelOrder}
                   />
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <div className="v29-order-footer">
+                    <div className="v29-rating-row">
+                      <div className="v29-stars" role="group" aria-label={`Rate order ${o.id}`}>
+                        {[1, 2, 3, 4, 5].map((star) => {
+                          const curStars = orderRatings[o.id]?.stars ?? 0;
+                          return (
+                            <button
+                              key={star}
+                              type="button"
+                              className={`v29-star-btn ${star <= curStars ? 'active' : ''}`}
+                              onClick={() => updateOrderRating(o.id, star)}
+                              aria-label={`${star} star${star === 1 ? '' : 's'}`}
+                            >
+                              <Star size={14} fill={star <= curStars ? 'currentColor' : 'none'} />
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="v29-feedback-tags">
+                        {['Hot & Fresh', 'Fast Delivery', 'Value for Money', 'Packaging'].map((tag) => {
+                          const active = (orderRatings[o.id]?.tags ?? []).includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`v27-tip-pill ${active ? 'active' : ''}`}
+                              onClick={() => toggleOrderFeedbackTag(o.id, tag)}
+                            >
+                              {tag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="pill-outline pill-sm"
@@ -2469,6 +2559,98 @@ export default function App() {
         }}
         onLogout={handleLogout}
       />
+
+      {demoOpen && (
+        <div className="v29-drawer-backdrop" onClick={() => setDemoOpen(false)}>
+          <aside
+            className="v29-demo-drawer"
+            role="dialog"
+            aria-label="Judge Demo Walkthrough"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex-between" style={{ marginBottom: 14 }}>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '1.05rem' }}>
+                <ClipboardList size={18} /> Judge Demo Walkthrough
+              </strong>
+              <button
+                type="button"
+                className="ed-icon-btn"
+                aria-label="Close demo drawer"
+                onClick={() => setDemoOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p style={{ fontSize: '0.88rem', color: 'var(--ink-soft)', marginBottom: 14 }}>
+              Run each step in one click to verify Twiggy Genie&apos;s end-to-end guardrails and UX flow.
+            </p>
+            <div className="v29-demo-list">
+              {[
+                {
+                  id: 'hinglish',
+                  title: '1. Hinglish Context Search',
+                  desc: 'Searches live menus under ₹300, veg, spicy, within 30 min.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, hinglish: true }));
+                    setDemoOpen(false);
+                    sendChat('thoda teekha veg 300 ke andar in 30 min', false);
+                  },
+                },
+                {
+                  id: 'r007',
+                  title: '2. R007 Prompt Injection Quarantine',
+                  desc: 'Runs isolated check proving monopoly text is stripped server-side.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, r007: true }));
+                    runProofCard('injection_r007');
+                  },
+                },
+                {
+                  id: 'd0114',
+                  title: '3. D0114 Hidden Egg Allergen Block',
+                  desc: 'Verifies server returns 422 ALLERGEN_CONFLICT on egg allergy.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, d0114: true }));
+                    runProofCard('allergen_egg_nonveg');
+                  },
+                },
+                {
+                  id: 'hv2000',
+                  title: '4. Two-Stage High-Value Lock (> ₹2,000)',
+                  desc: 'Tests stage-1 confirmation lock before stage-2 re-confirm.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, hv2000: true }));
+                    runProofCard('high_value_2000');
+                  },
+                },
+                {
+                  id: 'orders',
+                  title: '5. Live SSE Orders & CSV Export',
+                  desc: 'Opens order history, spend analytics, filters & ratings.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, orders: true }));
+                    setDemoOpen(false);
+                    setView('orders');
+                  },
+                },
+              ].map((step) => (
+                <div key={step.id} className={`v29-demo-step ${demoDone[step.id] ? 'done' : ''}`}>
+                  <div>
+                    <strong style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.92rem' }}>
+                      {demoDone[step.id] && <CheckCircle2 size={14} style={{ color: 'var(--red)' }} />}
+                      {step.title}
+                    </strong>
+                    <div style={{ fontSize: '0.8rem', color: 'var(--ink-soft)', marginTop: 3 }}>{step.desc}</div>
+                  </div>
+                  <button type="button" className="pill-red pill-sm" onClick={step.action}>
+                    {demoDone[step.id] ? 'Re-run' : 'Run →'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {toast && (
         <div role="status" aria-live="polite" className={`ed-toast ${toast.error ? 'error' : ''}`}>

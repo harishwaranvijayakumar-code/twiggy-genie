@@ -140,6 +140,19 @@ export default function App() {
   const [sharedGroupItems, setSharedGroupItems] = useState<Array<{ dish_id: string; quantity: number }>>([]);
   const [groupBusy, setGroupBusy] = useState(false);
 
+  // V2.5 Team Lunch Budget Caps
+  const [teamCap, setTeamCap] = useState<string>(() => localStorage.getItem('twg_team_cap') || '');
+  const [teamSize, setTeamSize] = useState<number>(() => Math.max(1, Number(localStorage.getItem('twg_team_size') || 1)));
+
+  useEffect(() => {
+    if (teamCap) localStorage.setItem('twg_team_cap', teamCap);
+    else localStorage.removeItem('twg_team_cap');
+  }, [teamCap]);
+
+  useEffect(() => {
+    localStorage.setItem('twg_team_size', String(teamSize));
+  }, [teamSize]);
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -694,6 +707,12 @@ export default function App() {
   const freeDelTarget = 499;
   const freeDelLeft = Math.max(0, freeDelTarget - cartSubtotal);
   const freeDelPct = Math.min(100, Math.round((cartSubtotal / freeDelTarget) * 100));
+
+  // V2.5 Team Lunch Budget derived values
+  const parsedCap = Number(teamCap) > 0 ? Number(teamCap) : 0;
+  const totalBudget = parsedCap * teamSize;
+  const budgetPct = totalBudget > 0 ? Math.min(100, Math.round((cartSubtotal / totalBudget) * 100)) : 0;
+  const budgetDiff = totalBudget > 0 ? totalBudget - cartSubtotal : 0;
 
   useEffect(() => {
     localStorage.setItem('twg_view_mode', judgeMode ? 'judge' : 'user');
@@ -1752,6 +1771,66 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* V2.5 Team Lunch Budget Cap */}
+          <div className="budget-cap-box">
+            <div className="budget-cap-controls">
+              <div className="budget-field">
+                <label htmlFor="twg-cap">Budget / Person (₹)</label>
+                <input
+                  id="twg-cap"
+                  type="number"
+                  min={0}
+                  step={50}
+                  placeholder="e.g. 300"
+                  value={teamCap}
+                  onChange={(e) => setTeamCap(e.target.value)}
+                />
+              </div>
+              <div className="budget-field">
+                <label htmlFor="twg-size">Team Size</label>
+                <input
+                  id="twg-size"
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={teamSize}
+                  onChange={(e) => setTeamSize(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                />
+              </div>
+              {parsedCap > 0 && (
+                <button
+                  type="button"
+                  className="pill-outline pill-sm"
+                  onClick={() => {
+                    setTeamCap('');
+                    setTeamSize(1);
+                  }}
+                >
+                  Clear Cap
+                </button>
+              )}
+            </div>
+
+            {totalBudget > 0 && (
+              <div className="budget-status">
+                <div className="flex-between" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.84rem' }}>
+                  <span>
+                    Subtotal: <strong>₹{cartSubtotal}</strong> / ₹{totalBudget} ({teamSize} × ₹{parsedCap})
+                  </span>
+                  <span style={{ color: budgetDiff < 0 ? 'var(--red)' : 'var(--ink-soft)', fontWeight: 700 }}>
+                    {budgetDiff >= 0 ? `₹${budgetDiff} remaining` : `₹${Math.abs(budgetDiff)} over budget`}
+                  </span>
+                </div>
+                <div className="budget-meter" aria-hidden="true">
+                  <div
+                    className={`budget-meter-fill ${budgetDiff < 0 ? 'over' : ''}`}
+                    style={{ width: `${budgetPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <CartEditorialCard

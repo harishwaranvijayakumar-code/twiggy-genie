@@ -1931,3 +1931,46 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
   color: #bfdbfe;
   background: #172554;
 }
+
+/* ==================== V2.4 VOICE INPUT ==================== */
+.voice-btn {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border: none !important;
+  border-left: 1.5px solid var(--rule) !important;
+  padding: 0 14px !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.voice-btn:hover:not(:disabled) {
+  background: var(--cream-deep) !important;
+}
+
+.voice-btn.listening {
+  background: var(--red-soft) !important;
+  color: var(--red) !important;
+  animation: tg-pulse 1s ease-in-out infinite;
+}
+
+/* ==================== V2.4 GROUP ORDER BANNER ==================== */
+.group-import-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border: 1.5px solid var(--red);
+  background: var(--red-soft);
+  color: var(--ink);
+}
+
+.group-import-sub {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  margin-top: 4px;
+  color: var(--ink-soft);
+}

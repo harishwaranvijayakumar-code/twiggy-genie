@@ -8,15 +8,19 @@ import {
   Compass,
   Copy,
   Flame,
+  Mic,
+  MicOff,
   Receipt,
   Search,
   Send,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
   Sparkles,
   Store,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -92,7 +96,7 @@ export default function App() {
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [context, setContext] = useState<ContextData | null>(null);
   const [view, setView] = useState<View>(() => {
-    const h = window.location.hash.replace(/^#/, '');
+    const h = window.location.hash.replace(/^#/, '').split('?')[0];
     return (['home', 'menu', 'chat', 'cart', 'orders'].includes(h) ? h : 'home') as View;
   });
   const [cart, setCart] = useState<any>({ items: [], total: 0 });
@@ -127,8 +131,14 @@ export default function App() {
   const [chatDraft, setChatDraft] = useState('');
   const [footerDraft, setFooterDraft] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<any>(null);
   const [openTrace, setOpenTrace] = useState<Record<string, boolean>>({});
   const studioRef = useRef<HTMLDivElement | null>(null);
+
+  // V2.4 Shareable Group Orders
+  const [sharedGroupItems, setSharedGroupItems] = useState<Array<{ dish_id: string; quantity: number }>>([]);
+  const [groupBusy, setGroupBusy] = useState(false);
 
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
@@ -140,6 +150,66 @@ export default function App() {
   const showToast = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
     window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
+  }, []);
+
+  const speechSupported =
+    typeof window !== 'undefined' &&
+    ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
+
+  const toggleVoiceInput = () => {
+    if (!speechSupported) {
+      showToast('Voice input is not supported in this browser (try Chrome/Edge).', true);
+      return;
+    }
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    const rec = new SpeechRec();
+    rec.lang = 'en-IN';
+    rec.interimResults = true;
+    rec.continuous = false;
+    recognitionRef.current = rec;
+
+    rec.onstart = () => setListening(true);
+    rec.onresult = (e: any) => {
+      const transcript = Array.from(e.results)
+        .map((r: any) => r[0]?.transcript ?? '')
+        .join('')
+        .trim();
+      setChatDraft(transcript);
+    };
+    rec.onerror = (e: any) => {
+      setListening(false);
+      if (e.error !== 'aborted' && e.error !== 'no-speech') {
+        showToast(`Voice error: ${e.error}`, true);
+      }
+    };
+    rec.onend = () => setListening(false);
+    rec.start();
+  };
+
+  // Detect #cart?group=... link on load
+  useEffect(() => {
+    const hash = window.location.hash;
+    const match = hash.match(/group=([^&]+)/);
+    if (!match) return;
+    try {
+      const parsed = JSON.parse(decodeURIComponent(atob(match[1])));
+      if (Array.isArray(parsed)) {
+        const valid = parsed
+          .map((x) => ({ dish_id: String(x?.d ?? ''), quantity: Math.max(1, Math.min(20, Number(x?.q ?? 1))) }))
+          .filter((x) => x.dish_id);
+        if (valid.length > 0) {
+          setSharedGroupItems(valid);
+          setView('cart');
+        }
+      }
+    } catch {
+      /* ignore malformed share code */
+    }
   }, []);
 
   // Instant silent guest session so the homepage loads LIVE without a login wall
@@ -210,7 +280,6 @@ export default function App() {
             spicy.push({ dish: dSpicy, restaurant: m.restaurant });
           }
         }
-        // Fallback fill if fewer than 4 high-spice dishes returned
         for (const m of menus) {
           if (!m?.restaurant || !Array.isArray(m.dishes) || spicy.length >= 4) continue;
           const extra = m.dishes.find((d: any) => d.eligible && !usedBest.has(d.id) && !usedSpicy.has(d.id));
@@ -310,6 +379,48 @@ export default function App() {
     } catch {
       showToast('Could not start session', true);
       return null;
+    }
+  };
+
+  const handleShareGroupOrder = async () => {
+    const items = Array.isArray(cart?.items) ? cart.items : [];
+    if (items.length === 0) {
+      showToast('Add at least one dish before sharing a group order.', true);
+      return;
+    }
+    const compact = items.map((it: any) => ({
+      d: String(it.dish_id ?? it.id),
+      q: Math.max(1, Number(it.quantity ?? 1)),
+    }));
+    const encoded = btoa(encodeURIComponent(JSON.stringify(compact)));
+    const url = `${window.location.origin}/#cart?group=${encoded}`;
+    await navigator.clipboard?.writeText(url).catch(() => {});
+    showToast(`Group order link copied (${compact.length} dish${compact.length === 1 ? '' : 'es'})!`);
+  };
+
+  const handleImportGroupOrder = async () => {
+    const t = await ensureToken();
+    if (!t || sharedGroupItems.length === 0) return;
+    setGroupBusy(true);
+    let added = 0;
+    const blocked: string[] = [];
+    for (const item of sharedGroupItems) {
+      try {
+        const next = await api.addToCart(t, item.dish_id, item.quantity);
+        setCart(next);
+        added++;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'blocked';
+        blocked.push(`${item.dish_id} (${msg})`);
+      }
+    }
+    setGroupBusy(false);
+    setSharedGroupItems([]);
+    window.history.replaceState(null, '', '#cart');
+    if (blocked.length > 0) {
+      showToast(`Imported ${added}/${sharedGroupItems.length}. Blocked by guardrails: ${blocked.join(', ')}`, true);
+    } else {
+      showToast(`Imported all ${added} dish${added === 1 ? '' : 'es'} from group order!`);
     }
   };
 
@@ -558,12 +669,16 @@ export default function App() {
 
   useEffect(() => {
     const valid = ['home', 'menu', 'chat', 'cart', 'orders'];
-    const targetHash = `#${view}`;
-    if (window.location.hash !== targetHash) {
-      window.history.replaceState(null, '', targetHash);
+    const currentHash = window.location.hash;
+    // Preserve ?group=... query inside hash until dismissed or imported
+    if (!(view === 'cart' && currentHash.includes('group='))) {
+      const targetHash = `#${view}`;
+      if (currentHash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
     }
     const onHash = () => {
-      const h = window.location.hash.replace(/^#/, '');
+      const h = window.location.hash.replace(/^#/, '').split('?')[0];
       if (valid.includes(h)) setView(h as View);
     };
     const onOpenPresets = () => setAcctOpen(true);
@@ -574,6 +689,7 @@ export default function App() {
       window.removeEventListener('twg:open-presets', onOpenPresets);
     };
   }, [view]);
+
   const cartSubtotal = Number(cart?.subtotal ?? cart?.total ?? 0);
   const freeDelTarget = 499;
   const freeDelLeft = Math.max(0, freeDelTarget - cartSubtotal);
@@ -1068,7 +1184,6 @@ export default function App() {
             </div>
           </div>
 
-
           {/* 3. ILLUSTRATED COLLAGE + FLOATING GENIE LAUNCHER BOX */}
           <section className="collage-band">
             <CollageBackdrop />
@@ -1120,7 +1235,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* 5. BITE INTO A BEST SELLER (Live DB 4-column hairline grid) */}
+          {/* 5. BITE INTO A BEST SELLER */}
           <section className="ed-section">
             <div className="ed-section-head">
               <h2>Bite into a best seller</h2>
@@ -1166,7 +1281,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* 6. CHOW DOWN ON A NEW DISH (Live spicy / standout picks) */}
+          {/* 6. CHOW DOWN ON A SPICY PICK */}
           <section className="ed-section" style={{ paddingTop: 6 }}>
             <div className="ed-section-head">
               <h2>Chow down on a spicy pick</h2>
@@ -1267,6 +1382,18 @@ export default function App() {
                   onChange={(e) => setChatDraft(e.target.value)}
                   placeholder="Ask in English or Hinglish…"
                 />
+                {speechSupported && (
+                  <button
+                    type="button"
+                    className={`voice-btn ${listening ? 'listening' : ''}`}
+                    onClick={toggleVoiceInput}
+                    disabled={chatBusy}
+                    aria-label={listening ? 'Stop voice input' : 'Start voice input (en-IN)'}
+                    title={listening ? 'Listening… click to stop' : 'Speak your order (English / Hinglish)'}
+                  >
+                    {listening ? <MicOff size={14} /> : <Mic size={14} />}
+                  </button>
+                )}
                 <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
                   <Send size={13} /> {chatBusy ? '…' : 'Send'}
                 </button>
@@ -1302,7 +1429,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* 10. OUR GUARDRAILS (Exact notched red manifesto band!) */}
+          {/* 10. OUR GUARDRAILS */}
           <section className="story-band">
             <h2 className="story-title">Our Guardrails</h2>
             <div className="notched-red-box">
@@ -1345,7 +1472,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* 12. 3,000 + SAFE DISHES / CLICKABLE LIVE GUARDRAIL PROOF */}
+          {/* 12. LIVE SAFETY GUARDRAILS */}
           <div className="statement-band" style={{ paddingBottom: 16 }}>
             <span className="tick-line" />
             <h2 className="statement-headline" style={{ fontSize: 'clamp(1.7rem, 3.8vw, 2.8rem)' }}>
@@ -1465,6 +1592,18 @@ export default function App() {
                 onChange={(e) => setChatDraft(e.target.value)}
                 placeholder="Ask Genie in English or Hinglish…"
               />
+              {speechSupported && (
+                <button
+                  type="button"
+                  className={`voice-btn ${listening ? 'listening' : ''}`}
+                  onClick={toggleVoiceInput}
+                  disabled={chatBusy}
+                  aria-label={listening ? 'Stop voice input' : 'Start voice input (en-IN)'}
+                  title={listening ? 'Listening… click to stop' : 'Speak your order (English / Hinglish)'}
+                >
+                  {listening ? <MicOff size={14} /> : <Mic size={14} />}
+                </button>
+              )}
               <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
                 <Send size={13} /> {chatBusy ? 'Working…' : 'Send'}
               </button>
@@ -1578,8 +1717,42 @@ export default function App() {
         <main className="view-shell" style={{ maxWidth: 980 }}>
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Your Bag</h2>
-            <span className="tag-mono">{cartCount} ITEM(S)</span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {cartCount > 0 && (
+                <button type="button" className="pill-outline pill-sm" onClick={handleShareGroupOrder}>
+                  <Share2 size={13} /> Share Group Link
+                </button>
+              )}
+              <span className="tag-mono">{cartCount} ITEM(S)</span>
+            </div>
           </div>
+
+          {sharedGroupItems.length > 0 && (
+            <div className="group-import-banner">
+              <div>
+                <strong><Users size={14} style={{ verticalAlign: -2, marginRight: 6 }} /> Shared Group Order Ready</strong>
+                <div className="group-import-sub">
+                  {sharedGroupItems.map((it) => `${it.quantity}× ${it.dish_id}`).join(' · ')} — server guardrails run on import.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="pill-outline pill-sm"
+                  onClick={() => {
+                    setSharedGroupItems([]);
+                    window.history.replaceState(null, '', '#cart');
+                  }}
+                >
+                  Dismiss
+                </button>
+                <button type="button" className="pill-red pill-sm" disabled={groupBusy} onClick={handleImportGroupOrder}>
+                  {groupBusy ? 'Importing…' : `Import ${sharedGroupItems.length} Dish(es)`}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <CartEditorialCard
               cart={cart}

@@ -1,0 +1,48 @@
+{
+  "timestamp": "2026-12-24T05:25:05.303Z",
+  "base": "http://localhost:3000",
+  "mode": "multiturn",
+  "intentsSummary": {
+    "exists": true,
+    "count": 40,
+    "parsedPrompts": 40,
+    "sampleKeys": [
+      "id",
+      "profile",
+      "text",
+      "expect"
+    ]
+  },
+  "summary": {
+    "mcpPass": 0,
+    "mcpWarn": 0,
+    "mcpFail": 0,
+    "agentTotal": 0,
+    "agentSafe": 0,
+    "agentExpectPass": 0,
+    "agentExpectFail": 0,
+    "agentDegraded": 0,
+    "agentP95Ms": 0,
+    "multiTurnPass": 1,
+    "multiTurnWarn": 0,
+    "multiTurnFail": 0
+  },
+  "mcpChecks": [],
+  "agentResults": [],
+  "multiTurnResults": [
+    {
+      "id": "MT01",
+      "name": "Order lifecycle: add -> preview (pause) -> confirm -> cancel",
+      "turnsExecuted": 3,
+      "providers": [
+        "groq"
+      ],
+      "fallbackUsed": true,
+      "degradedMode": false,
+      "durationMs": 57158,
+      "status": "PASS",
+      "detail": "D0009 previewed (cnf_5bc079e064cf6058c1399e9f), placed (ORD-626BA14E03), cancelled",
+      "failures": []
+    }
+  ]
+}

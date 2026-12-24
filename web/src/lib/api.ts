@@ -316,6 +316,7 @@ export const api = {
     history: Array<{ role: 'user' | 'assistant'; text: string }>,
     onEvent: (event: string, data: any) => void,
     signal?: AbortSignal,
+    simulateOutage = false,
   ) => {
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
@@ -323,7 +324,7 @@ export const api = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ message, history }),
+      body: JSON.stringify({ message, history, simulateOutage }),
       signal,
     });
     await consumeSse(res, onEvent, signal);

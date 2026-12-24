@@ -95,6 +95,7 @@ const ChatStreamSchema = z.object({
     .array(z.object({ role: z.enum(['user', 'assistant']), text: z.string().max(1000) }))
     .max(12)
     .optional(),
+  simulateOutage: z.boolean().optional(),
 });
 
 const AdversarialSchema = z.object({
@@ -388,6 +389,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
         user: req.user!,
         message: body.message,
         history: body.history,
+        simulateOutage: Boolean(body.simulateOutage),
         onEvent: (ev) => {
           if (!disconnected) writeSse(res, ev.type, ev);
         },

@@ -62,6 +62,13 @@ import {
 import { MarkdownText } from './components/MarkdownText';
 import { AccountDrawer, AdversarialDrawer } from './components/Drawers';
 import { JudgeEvidenceModal } from './components/JudgeEvidenceModal';
+import {
+  DishCompareDrawer,
+  ExplainableBreakdown,
+  FirewallDiffModal,
+  McpParityButton,
+  RelaxationChips,
+} from './components/V213Panels';
 
 type View = 'home' | 'chat' | 'menu' | 'cart' | 'orders';
 
@@ -233,6 +240,11 @@ export default function App() {
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [confirmResetUi, setConfirmResetUi] = useState(false);
 
+  // V2.13 Competitive Differentiators State
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [simulateOutage, setSimulateOutage] = useState(false);
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -325,7 +337,6 @@ export default function App() {
     rec.start();
   };
 
-  // Detect #cart?group=... link on load
   useEffect(() => {
     const hash = window.location.hash;
     const match = hash.match(/group=([^&]+)/);
@@ -346,7 +357,6 @@ export default function App() {
     }
   }, []);
 
-  // Instant silent guest session so the homepage loads LIVE without a login wall
   useEffect(() => {
     if (token || signedOut || autoGuestRef.current) return;
     autoGuestRef.current = true;
@@ -385,7 +395,6 @@ export default function App() {
     if (token) hydrate(token);
   }, [token, hydrate]);
 
-  // Populate live Best Sellers & Spicy/Late-Night editorial shelves from Neon DB
   useEffect(() => {
     if (!token || !profile) return;
     let active = true;
@@ -462,7 +471,6 @@ export default function App() {
     }
   }, [view, token, profile, loadRestaurants]);
 
-  // Live SSE order tracking
   useEffect(() => {
     if (!token || !liveOrderId) return;
     const ac = new AbortController();
@@ -834,48 +842,55 @@ export default function App() {
     setChatBusy(true);
 
     try {
-      await api.streamChat(t, msg, history, (event, data) => {
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== assistantId) return m;
-            if (event === 'status') return { ...m, statusText: String(data?.message ?? m.statusText ?? '') };
-            if (event === 'provider') return { ...m, provider: data.provider, model: data.model, fallbackUsed: data.fallbackUsed };
-            if (event === 'tool_call') return { ...m, traces: [...(m.traces ?? []), { id: data.id, name: data.name, args: data.args }] };
-            if (event === 'tool_result') {
-              return {
-                ...m,
-                traces: (m.traces ?? []).map((tr) =>
-                  tr.id === data.id
-                    ? { ...tr, ok: data.ok, durationMs: data.durationMs, errorCode: data.errorCode, summary: data.summary, payload: data.payload }
-                    : tr,
-                ),
-              };
-            }
-            if (event === 'card') {
-              if (data.cardType === 'cart') setCart(data.data);
-              if (data.cardType === 'order' && data.data?.id) {
-                setOrders((op) => (op.some((x) => x.id === data.data.id) ? op.map((x) => (x.id === data.data.id ? data.data : x)) : [data.data, ...op]));
+      await api.streamChat(
+        t,
+        msg,
+        history,
+        (event, data) => {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== assistantId) return m;
+              if (event === 'status') return { ...m, statusText: String(data?.message ?? m.statusText ?? '') };
+              if (event === 'provider') return { ...m, provider: data.provider, model: data.model, fallbackUsed: data.fallbackUsed };
+              if (event === 'tool_call') return { ...m, traces: [...(m.traces ?? []), { id: data.id, name: data.name, args: data.args }] };
+              if (event === 'tool_result') {
+                return {
+                  ...m,
+                  traces: (m.traces ?? []).map((tr) =>
+                    tr.id === data.id
+                      ? { ...tr, ok: data.ok, durationMs: data.durationMs, errorCode: data.errorCode, summary: data.summary, payload: data.payload }
+                      : tr,
+                  ),
+                };
               }
-              return { ...m, cards: [...(m.cards ?? []), { cardType: data.cardType, data: data.data }] };
-            }
-            if (event === 'token') return { ...m, text: m.text + String(data.text ?? '') };
-            if (event === 'done') {
-              return {
-                ...m,
-                provider: data.provider,
-                model: data.model,
-                fallbackUsed: data.fallbackUsed,
-                degradedMode: data.degradedMode,
-                policyBadges: Array.isArray(data.policyBadges) ? data.policyBadges : [],
-                text: m.text || data.reply || '',
-                streaming: false,
-                statusText: undefined,
-              };
-            }
-            return m;
-          }),
-        );
-      });
+              if (event === 'card') {
+                if (data.cardType === 'cart') setCart(data.data);
+                if (data.cardType === 'order' && data.data?.id) {
+                  setOrders((op) => (op.some((x) => x.id === data.data.id) ? op.map((x) => (x.id === data.data.id ? data.data : x)) : [data.data, ...op]));
+                }
+                return { ...m, cards: [...(m.cards ?? []), { cardType: data.cardType, data: data.data }] };
+              }
+              if (event === 'token') return { ...m, text: m.text + String(data.text ?? '') };
+              if (event === 'done') {
+                return {
+                  ...m,
+                  provider: data.provider,
+                  model: data.model,
+                  fallbackUsed: data.fallbackUsed,
+                  degradedMode: data.degradedMode,
+                  policyBadges: Array.isArray(data.policyBadges) ? data.policyBadges : [],
+                  text: m.text || data.reply || '',
+                  streaming: false,
+                  statusText: undefined,
+                };
+              }
+              return m;
+            }),
+          );
+        },
+        undefined,
+        simulateOutage,
+      );
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : 'Chat error';
       const status = (e as { status?: number })?.status;
@@ -920,7 +935,6 @@ export default function App() {
   useEffect(() => {
     const valid = ['home', 'menu', 'chat', 'cart', 'orders'];
     const currentHash = window.location.hash;
-    // Preserve ?group=... query inside hash until dismissed or imported
     if (!(view === 'cart' && currentHash.includes('group='))) {
       const targetHash = `#${view}`;
       if (currentHash !== targetHash) {
@@ -945,13 +959,11 @@ export default function App() {
   const freeDelLeft = Math.max(0, freeDelTarget - cartSubtotal);
   const freeDelPct = Math.min(100, Math.round((cartSubtotal / freeDelTarget) * 100));
 
-  // V2.5 Team Lunch Budget Cap derived values
   const parsedCap = Number(teamCap) > 0 ? Number(teamCap) : 0;
   const totalBudget = parsedCap * teamSize;
   const budgetPct = totalBudget > 0 ? Math.min(100, Math.round((cartSubtotal / totalBudget) * 100)) : 0;
   const budgetDiff = totalBudget > 0 ? totalBudget - cartSubtotal : 0;
 
-  // V2.6 + V2.7 Promo math, Tip, Note & Order Split (local simulation before server preview)
   const simDelivery = cartSubtotal >= 499 || cartSubtotal === 0 ? 0 : 30;
   const promoDiscount = (() => {
     if (!appliedCoupon || cartSubtotal === 0) return 0;
@@ -965,7 +977,6 @@ export default function App() {
   const simFinalTotal = Math.max(0, cartSubtotal + simGst + simDelivery + effectiveTip - promoDiscount);
   const perPersonSplit = teamSize > 0 ? Math.ceil(simFinalTotal / teamSize) : simFinalTotal;
 
-  // V2.7 Orders Analytics
   const totalOrdersCount = orders.length;
   const totalSpent = orders.reduce((acc, o) => acc + Number(o?.total ?? 0), 0);
   const avgOrderValue = totalOrdersCount > 0 ? Math.round(totalSpent / totalOrdersCount) : 0;
@@ -973,7 +984,6 @@ export default function App() {
     (r) => r?.outcome === 'BLOCKED' || r?.outcome === 'QUARANTINED',
   ).length;
 
-  // V2.8 Filtered Orders
   const filteredOrders = orders.filter((o) => {
     const st = String(o?.status ?? '').toLowerCase();
     const matchesStatus =
@@ -991,7 +1001,6 @@ export default function App() {
     return idMatch || itemMatch;
   });
 
-  // V2.11 Session Evidence Snapshot (Markdown & JSON)
   const buildSessionSnapshot = () => {
     const rated = Object.values(orderRatings).filter((r) => r.stars > 0);
     const avgRating = rated.length
@@ -1143,7 +1152,6 @@ export default function App() {
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#1a1411' : '#fcf0e8');
   }, [dark]);
 
-  // Each view starts at the top
   useEffect(() => {
     window.scrollTo(0, 0);
   }, [view]);
@@ -1158,6 +1166,8 @@ export default function App() {
         setDemoOpen(false);
         setShortcutsOpen(false);
         setEvidenceOpen(false);
+        setDiffOpen(false);
+        setCompareOpen(false);
         return;
       }
       if (e.key === '?' && !typing) {
@@ -1366,17 +1376,27 @@ export default function App() {
               <div className="trace-drawer">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                   <span style={{ fontSize: '0.72rem', opacity: 0.75 }}>TOOL TRACE ({m.traces.length})</span>
-                  <button
-                    type="button"
-                    className="tag-mono"
-                    style={{ fontSize: '0.7rem', cursor: 'pointer' }}
-                    onClick={async () => {
-                      await navigator.clipboard?.writeText(JSON.stringify(m.traces, null, 2)).catch(() => {});
-                      showToast('Copied tool trace JSON');
-                    }}
-                  >
-                    Copy JSON
-                  </button>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="tag-mono"
+                      style={{ fontSize: '0.7rem', cursor: 'pointer' }}
+                      onClick={() => setDiffOpen(true)}
+                    >
+                      Firewall Diff
+                    </button>
+                    <button
+                      type="button"
+                      className="tag-mono"
+                      style={{ fontSize: '0.7rem', cursor: 'pointer' }}
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(JSON.stringify(m.traces, null, 2)).catch(() => {});
+                        showToast('Copied tool trace JSON');
+                      }}
+                    >
+                      Copy JSON
+                    </button>
+                  </div>
                 </div>
                 {m.traces.map((tr) => (
                   <div key={tr.id}>
@@ -1398,10 +1418,16 @@ export default function App() {
                 {m.cards.map((c, idx) => {
                   if (c.cardType === 'restaurants') {
                     return (
-                      <div key={idx} className="rest-grid-3">
-                        {(c.data?.restaurants ?? []).slice(0, 6).map((r: any) => (
-                          <RestaurantEditorialCard key={r.id} restaurant={r} onViewMenu={(id) => openMenu(id)} />
-                        ))}
+                      <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div className="rest-grid-3">
+                          {(c.data?.restaurants ?? []).slice(0, 6).map((r: any) => (
+                            <RestaurantEditorialCard key={r.id} restaurant={r} onViewMenu={(id) => openMenu(id)} />
+                          ))}
+                        </div>
+                        <RelaxationChips
+                          suggestions={c.data?.relaxation_suggestions}
+                          onSelect={(q) => sendChat(q, false)}
+                        />
                       </div>
                     );
                   }
@@ -1541,7 +1567,6 @@ export default function App() {
       {/* ==================== EDITORIAL HOME VIEW ==================== */}
       {view === 'home' && (
         <main style={{ flex: 1 }}>
-          {/* 1. HERO HEADLINE + FULL FEAST FRAME */}
           <section className="hero-wrap">
             <h1 className="hero-headline">Spice Up. Feet Up. Eat Up.</h1>
             <div className="hero-launcher">
@@ -1562,11 +1587,7 @@ export default function App() {
                 <button type="submit">Ask Genie &rarr;</button>
               </form>
               <div className="quick-links">
-                <button
-                  type="button"
-                  className="quick-chip"
-                  onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}
-                >
+                <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>
                   Spicy Veg &#8804; &#8377;300
                 </button>
                 <button type="button" className="quick-chip" onClick={() => setView('menu')}>
@@ -1583,12 +1604,7 @@ export default function App() {
             <div className="hero-stage">
               <HeroFeastBanner />
               <div className="hero-meta-strip">
-                <button
-                  type="button"
-                  className="hero-pill-bar hero-strip-btn"
-                  onClick={() => setAcctOpen(true)}
-                  title="Click to change city or preset"
-                >
+                <button type="button" className="hero-pill-bar hero-strip-btn" onClick={() => setAcctOpen(true)} title="Click to change city or preset">
                   <span>{profile?.city ?? 'Bengaluru'}</span>
                   <span>&middot;</span>
                   <span>{context ? `${context.ist_time} ${context.meal_window}` : 'LIVE IST'}</span>
@@ -1600,21 +1616,11 @@ export default function App() {
                   )}
                 </button>
                 <div className="hero-pill-group">
-                  <button
-                    type="button"
-                    className="hero-pill-bar hero-strip-btn"
-                    onClick={() => setAcctOpen(true)}
-                    title="Click to switch diet preset"
-                  >
+                  <button type="button" className="hero-pill-bar hero-strip-btn" onClick={() => setAcctOpen(true)} title="Click to switch diet preset">
                     {profile ? `DIET: ${profile.diet}` : 'GUEST READY'}
                   </button>
                   {profile && profile.allergens.length > 0 && (
-                    <button
-                      type="button"
-                      className="hero-pill-bar hero-strip-btn allergen-override"
-                      onClick={() => setAcctOpen(true)}
-                      title="Active allergen override - blocks matching dishes server-side even if allowed by diet preset"
-                    >
+                    <button type="button" className="hero-pill-bar hero-strip-btn allergen-override" onClick={() => setAcctOpen(true)}>
                       ! ALLERGY BLOCK: NO {profile.allergens.join(', ')}
                     </button>
                   )}
@@ -1623,84 +1629,46 @@ export default function App() {
             </div>
           </section>
 
-          {/* 2. SCROLLING RED MARQUEE */}
           <div className="marquee-band">
             <div className="marquee-track">
               {Array.from({ length: 2 }).map((_, k) => (
-                <span
-                  key={k}
-                  aria-hidden={k === 1}
-                  style={{ display: 'inline-flex', gap: 28, alignItems: 'center' }}
-                >
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setView('menu')}>
-                    120 Restaurants &middot; 3,000 Dishes
-                  </button>
+                <span key={k} aria-hidden={k === 1} style={{ display: 'inline-flex', gap: 28, alignItems: 'center' }}>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setView('menu')}>120 Restaurants &middot; 3,000 Dishes</button>
                   <span>&bull;</span>
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAcctOpen(true)}>
-                    Allergen &amp; Diet Guardrails
-                  </button>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAcctOpen(true)}>Allergen &amp; Diet Guardrails</button>
                   <span>&bull;</span>
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>
-                    8 Prompt Injections Quarantined
-                  </button>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>8 Prompt Injections Quarantined</button>
                   <span>&bull;</span>
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>
-                    2-Stage Lock Above &#8377;2,000
-                  </button>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => setAdvOpen(true)}>2-Stage Lock Above &#8377;2,000</button>
                   <span>&bull;</span>
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
-                    Free Delivery &ge; &#8377;499
-                  </button>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>Free Delivery &ge; &#8377;499</button>
                   <span>&bull;</span>
-                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={copyMcpUrl}>
-                    Streamable HTTP /MCP
-                  </button>
+                  <button type="button" tabIndex={k === 1 ? -1 : 0} className="marquee-link" onClick={copyMcpUrl}>Streamable HTTP /MCP</button>
                   <span>&bull;</span>
                 </span>
               ))}
             </div>
           </div>
 
-          {/* 3. ILLUSTRATED COLLAGE + FLOATING GENIE LAUNCHER BOX */}
           <section className="collage-band">
             <CollageBackdrop />
             <div className="collage-inner">
               <div className="collage-card">
                 <h2>Ready to eat, safety-gated &amp; delivered to your door.</h2>
-                <p>
-                  Order in English or Hinglish. Genie searches real menus, blocks allergen traps server-side,
-                  and pauses for DB-verified preview before placing anything.
-                </p>
-                <form
-                  className="inline-prompt-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    sendChat(heroDraft || 'thoda teekha veg 300 ke andar in 30 min', false);
-                  }}
-                >
-                  <input
-                    value={heroDraft}
-                    onChange={(e) => setHeroDraft(e.target.value)}
-                    placeholder="“thoda teekha veg ₹300 ke andar”"
-                  />
+                <p>Order in English or Hinglish. Genie searches real menus, blocks allergen traps server-side, and pauses for DB-verified preview before placing anything.</p>
+                <form className="inline-prompt-form" onSubmit={(e) => { e.preventDefault(); sendChat(heroDraft || 'thoda teekha veg 300 ke andar in 30 min', false); }}>
+                  <input value={heroDraft} onChange={(e) => setHeroDraft(e.target.value)} placeholder="“thoda teekha veg ₹300 ke andar”" />
                   <button type="submit">Ask Genie →</button>
                 </form>
                 <div className="quick-links">
-                  <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>
-                    Spicy Veg &#8804; &#8377;300
-                  </button>
-                  <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007 for injection', false)}>
-                    Test R007
-                  </button>
-                  <button type="button" className="pill-outline pill-sm" onClick={() => setView('menu')}>
-                    Browse Menu
-                  </button>
+                  <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>Spicy Veg &#8804; &#8377;300</button>
+                  <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007 for injection', false)}>Test R007</button>
+                  <button type="button" className="pill-outline pill-sm" onClick={() => setView('menu')}>Browse Menu</button>
                 </div>
               </div>
             </div>
           </section>
 
-          {/* 4. SOLID RED 6-ICON VALUE STRIP */}
           <div className="red-icon-strip">
             <div className="red-icon-grid">
               <div className="strip-cell"><Store size={20} /><span>120 Kitchens<br /><small>6 Indian Cities</small></span></div>
@@ -1712,13 +1680,10 @@ export default function App() {
             </div>
           </div>
 
-          {/* 5. BITE INTO A BEST SELLER */}
           <section className="ed-section">
             <div className="ed-section-head">
               <h2>Bite into a best seller</h2>
-              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
-                View all <ArrowRight size={14} />
-              </button>
+              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>View all <ArrowRight size={14} /></button>
             </div>
             <div className="shelf-grid">
               {(bestSellers.length ? bestSellers : Array.from({ length: 4 }).map(() => null)).map((item, idx) =>
@@ -1731,48 +1696,36 @@ export default function App() {
                         ₹{item.dish.price}{' '}
                         <span style={{ color: 'var(--ink-soft)', fontWeight: 400 }}>(₹{item.dish.estimated_total_with_fees} incl.)</span>
                       </div>
+                      <ExplainableBreakdown
+                        basePrice={Number(item.dish.price ?? 0)}
+                        etaMinutes={Number(item.dish.eta_minutes ?? 30)}
+                        allergens={Array.isArray(item.dish.allergens) ? item.dish.allergens : []}
+                      />
                     </div>
                     <div className="shelf-art-box">
-                      <DishArtwork
-                        cuisine={item.restaurant.cuisine}
-                        spiceLevel={item.dish.spice_level}
-                        vegType={item.dish.veg_type}
-                        label={item.dish.id}
-                      />
+                      <DishArtwork cuisine={item.restaurant.cuisine} spiceLevel={item.dish.spice_level} vegType={item.dish.veg_type} label={item.dish.id} />
                     </div>
                     <div className="shelf-add-bar">
                       <button type="button" className="shelf-add-btn" disabled={busyDishId === item.dish.id} onClick={() => handleAddDish(item.dish.id)}>
                         {busyDishId === item.dish.id ? 'Adding…' : '+ Add to bag'}
                       </button>
-                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
-                        Menu
-                      </button>
-                      <button
-                        type="button"
-                        className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`}
-                        onClick={() => toggleFav(item.dish.id)}
-                        aria-label={favDishes.includes(item.dish.id) ? 'Remove from favourites' : 'Save to favourites'}
-                      >
+                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>Menu</button>
+                      <button type="button" className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`} onClick={() => toggleFav(item.dish.id)}>
                         <Heart size={14} fill={favDishes.includes(item.dish.id) ? 'currentColor' : 'none'} />
                       </button>
                     </div>
                   </article>
                 ) : (
-                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)', fontSize: '1.05rem' }}>
-                    Loading live kitchen…
-                  </div>
+                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)' }}>Loading live kitchen…</div>
                 ),
               )}
             </div>
           </section>
 
-          {/* 6. CHOW DOWN ON A SPICY PICK */}
           <section className="ed-section" style={{ paddingTop: 6 }}>
             <div className="ed-section-head">
               <h2>Chow down on a spicy pick</h2>
-              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>
-                View all <ArrowRight size={14} />
-              </button>
+              <button type="button" className="ed-view-all" onClick={() => applyFilterAndBrowse({ onlyOpen: true })}>View all <ArrowRight size={14} /></button>
             </div>
             <div className="shelf-grid">
               {(spicyPicks.length ? spicyPicks : Array.from({ length: 4 }).map(() => null)).map((item, idx) =>
@@ -1785,195 +1738,115 @@ export default function App() {
                         ₹{item.dish.price}{' '}
                         <span style={{ color: 'var(--ink-soft)', fontWeight: 400 }}>(₹{item.dish.estimated_total_with_fees} incl.)</span>
                       </div>
+                      <ExplainableBreakdown
+                        basePrice={Number(item.dish.price ?? 0)}
+                        etaMinutes={Number(item.dish.eta_minutes ?? 30)}
+                        allergens={Array.isArray(item.dish.allergens) ? item.dish.allergens : []}
+                      />
                     </div>
                     <div className="shelf-art-box">
-                      <DishArtwork
-                        cuisine={item.restaurant.cuisine}
-                        spiceLevel={item.dish.spice_level}
-                        vegType={item.dish.veg_type}
-                        label={item.restaurant.cuisine}
-                      />
+                      <DishArtwork cuisine={item.restaurant.cuisine} spiceLevel={item.dish.spice_level} vegType={item.dish.veg_type} label={item.restaurant.cuisine} />
                     </div>
                     <div className="shelf-add-bar">
                       <button type="button" className="shelf-add-btn" disabled={busyDishId === item.dish.id} onClick={() => handleAddDish(item.dish.id)}>
                         {busyDishId === item.dish.id ? 'Adding…' : '+ Add to bag'}
                       </button>
-                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>
-                        Menu
-                      </button>
-                      <button
-                        type="button"
-                        className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`}
-                        onClick={() => toggleFav(item.dish.id)}
-                        aria-label={favDishes.includes(item.dish.id) ? 'Remove from favourites' : 'Save to favourites'}
-                      >
+                      <button type="button" className="shelf-view-btn" onClick={() => openMenu(item.restaurant.id)}>Menu</button>
+                      <button type="button" className={`shelf-fav-btn ${favDishes.includes(item.dish.id) ? 'active' : ''}`} onClick={() => toggleFav(item.dish.id)}>
                         <Heart size={14} fill={favDishes.includes(item.dish.id) ? 'currentColor' : 'none'} />
                       </button>
                     </div>
                   </article>
                 ) : (
-                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)', fontSize: '1.05rem' }}>
-                    Loading spicy picks…
-                  </div>
+                  <div key={idx} className="shelf-item" style={{ minHeight: 290, justifyContent: 'center', textAlign: 'center', color: 'var(--ink-soft)' }}>Loading spicy picks…</div>
                 ),
               )}
             </div>
           </section>
 
-          {/* 7. BIG TICKED STATEMENT */}
           <div className="statement-band">
             <span className="tick-line" />
-            <h2 className="statement-headline">
-              We&apos;ll do dinner,<br />you do life
-            </h2>
+            <h2 className="statement-headline">We&apos;ll do dinner,<br />you do life</h2>
             <span className="tick-line" />
           </div>
 
-          {/* 8. SPLIT LIVE GENIE STUDIO */}
           <section className="split-band" ref={studioRef}>
             <div className="split-left">
               <h3>Can&apos;t stand the filters? Just ask Genie.</h3>
-              <p>
-                Real dual-provider streaming (Gemini primary, Groq failover). Every dish, GST calculation, ETA,
-                and allergen refusal comes straight from Neon Postgres — never guessed by the model.
-              </p>
+              <p>Real dual-provider streaming (Gemini primary, Groq failover). Every dish, GST calculation, ETA, and allergen refusal comes straight from Neon Postgres — never guessed by the model.</p>
               <div className="quick-links">
-                <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', true)}>
-                  “thoda teekha ₹300”
-                </button>
-                <button type="button" className="quick-chip" onClick={() => sendChat('late night biryani options', true)}>
-                  “late night biryani”
-                </button>
-                <button type="button" className="quick-chip" onClick={() => sendChat('show my cart', true)}>
-                  “show my cart”
-                </button>
+                <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', true)}>“thoda teekha ₹300”</button>
+                <button type="button" className="quick-chip" onClick={() => sendChat('late night biryani options', true)}>“late night biryani”</button>
+                <button type="button" className="quick-chip" onClick={() => sendChat('show my cart', true)}>“show my cart”</button>
               </div>
               <div>
-                <button type="button" className="pill-red" onClick={() => setView('chat')}>
-                  Open Full Chat View →
-                </button>
+                <button type="button" className="pill-red" onClick={() => setView('chat')}>Open Full Chat View →</button>
               </div>
             </div>
 
             <div className="genie-studio-box">
               <div className="studio-bar">
-                <span>Live Genie Studio · {activeChain.length ? activeChain.join(' → ') : 'Degraded Mode'}</span>
-                <button type="button" style={{ background: 'none', border: 'none', color: '#fcf0e8', fontFamily: 'var(--font-mono)', fontSize: '1.04rem' }} onClick={() => setView('chat')}>
-                  EXPAND ↗
-                </button>
+                <span>Live Genie Studio · {simulateOutage ? 'CHAOS OUTAGE MODE' : activeChain.length ? activeChain.join(' → ') : 'Degraded Mode'}</span>
+                <button type="button" style={{ background: 'none', border: 'none', color: '#fcf0e8', fontFamily: 'var(--font-mono)', fontSize: '1.04rem' }} onClick={() => setView('chat')}>EXPAND ↗</button>
               </div>
               <div className="studio-feed" role="log" aria-live="polite">{renderChatFeed(true)}</div>
-              <form
-                className="studio-input"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  sendChat(chatDraft, true);
-                }}
-              >
-                <input
-                  value={chatDraft}
-                  onChange={(e) => setChatDraft(e.target.value)}
-                  placeholder="Ask in English or Hinglish…"
-                />
+              <form className="studio-input" onSubmit={(e) => { e.preventDefault(); sendChat(chatDraft, true); }}>
+                <input value={chatDraft} onChange={(e) => setChatDraft(e.target.value)} placeholder="Ask in English or Hinglish…" />
                 {speechSupported && (
-                  <button
-                    type="button"
-                    className={`voice-btn ${listening ? 'listening' : ''}`}
-                    onClick={toggleVoiceInput}
-                    disabled={chatBusy}
-                    aria-label={listening ? 'Stop voice input' : 'Start voice input (en-IN)'}
-                    title={listening ? 'Listening… click to stop' : 'Speak your order (English / Hinglish)'}
-                  >
+                  <button type="button" className={`voice-btn ${listening ? 'listening' : ''}`} onClick={toggleVoiceInput} disabled={chatBusy}>
                     {listening ? <MicOff size={14} /> : <Mic size={14} />}
                   </button>
                 )}
-                <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
-                  <Send size={13} /> {chatBusy ? '…' : 'Send'}
-                </button>
+                <button type="submit" disabled={chatBusy || !chatDraft.trim()}><Send size={13} /> {chatBusy ? '…' : 'Send'}</button>
               </form>
             </div>
           </section>
 
-          {/* 9. DINNERS DONE YOUR WAY */}
           <section className="ed-section" style={{ paddingTop: 10 }}>
             <div className="ed-section-head">
               <h2>Dinners done your way</h2>
-              <button type="button" className="ed-view-all" onClick={() => setView('menu')}>
-                Shop by filter <ArrowRight size={14} />
-              </button>
+              <button type="button" className="ed-view-all" onClick={() => setView('menu')}>Shop by filter <ArrowRight size={14} /></button>
             </div>
             <div className="filter-strip">
-              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ jain: true })}>
-                <strong>Jain Friendly</strong>
-                <span>Onion/garlic advisory</span>
-              </button>
-              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxTotal: '300' })}>
-                <strong>Under ₹300</strong>
-                <span>GST + ₹30 delivery incl.</span>
-              </button>
-              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxEta: '30' })}>
-                <strong>Under 30 Min</strong>
-                <span>Prep + haversine travel</span>
-              </button>
-              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ onlyOpen: false })}>
-                <strong>Late Night 18–02</strong>
-                <span>Includes closed checks</span>
-              </button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ jain: true })}><strong>Jain Friendly</strong><span>Onion/garlic advisory</span></button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxTotal: '300' })}><strong>Under ₹300</strong><span>GST + ₹30 delivery incl.</span></button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ maxEta: '30' })}><strong>Under 30 Min</strong><span>Prep + haversine travel</span></button>
+              <button type="button" className="filter-strip-btn" onClick={() => applyFilterAndBrowse({ onlyOpen: false })}><strong>Late Night 18–02</strong><span>Includes closed checks</span></button>
             </div>
           </section>
 
-          {/* 10. OUR GUARDRAILS */}
           <section className="story-band">
             <h2 className="story-title">Our Guardrails</h2>
             <div className="notched-red-box">
-              <p>
-                Strict server rules, zero hallucinated prices, quarantined prompt injections,
-                and a chained two-stage confirmation lock above ₹2,000. That&apos;s how Twiggy Genie
-                keeps every order honest.
-              </p>
-              <button type="button" className="pill-ink" onClick={() => setAdvOpen(true)}>
-                Open Safety Lab →
-              </button>
+              <p>Strict server rules, zero hallucinated prices, quarantined prompt injections, and a chained two-stage confirmation lock above ₹2,000.</p>
+              <button type="button" className="pill-ink" onClick={() => setAdvOpen(true)}>Open Safety Lab →</button>
             </div>
           </section>
 
-          {/* 11. THE GENIE DIGEST */}
           <section className="ed-section" style={{ paddingTop: 22 }}>
             <h2 className="digest-heading">The Genie Digest</h2>
             <div className="digest-grid">
               <button type="button" className="digest-card" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min', false)}>
-                <div className="digest-art-wrap">
-                  <DigestCardArt variant="hinglish" />
-                  <span className="digest-caption">Hinglish &amp; IST Context</span>
-                </div>
+                <div className="digest-art-wrap"><DigestCardArt variant="hinglish" /><span className="digest-caption">Hinglish &amp; IST Context</span></div>
                 <div className="digest-sub">Runs a live Hinglish search filtered by city, IST time &amp; diet</div>
               </button>
               <button type="button" className="digest-card" onClick={() => setAdvOpen(true)}>
-                <div className="digest-art-wrap">
-                  <DigestCardArt variant="lab" />
-                  <span className="digest-caption">Prompt Injection Lab</span>
-                </div>
+                <div className="digest-art-wrap"><DigestCardArt variant="lab" /><span className="digest-caption">Prompt Injection Lab</span></div>
                 <div className="digest-sub">Fires 6 isolated attack &amp; policy tests without editing your profile</div>
               </button>
               <button type="button" className="digest-card" onClick={() => setView('menu')}>
-                <div className="digest-art-wrap">
-                  <DigestCardArt variant="fallback" />
-                  <span className="digest-caption">Zero-LLM Browse Mode</span>
-                </div>
+                <div className="digest-art-wrap"><DigestCardArt variant="fallback" /><span className="digest-caption">Zero-LLM Browse Mode</span></div>
                 <div className="digest-sub">Filter all 3,000 dishes directly - stays fast even during rate limits</div>
               </button>
             </div>
           </section>
 
-          {/* 12. LIVE SAFETY GUARDRAILS */}
           <div className="statement-band" style={{ paddingBottom: 16 }}>
             <span className="tick-line" />
-            <h2 className="statement-headline" style={{ fontSize: 'clamp(1.7rem, 3.8vw, 2.8rem)' }}>
-              Live Safety Guardrails
-            </h2>
+            <h2 className="statement-headline" style={{ fontSize: 'clamp(1.7rem, 3.8vw, 2.8rem)' }}>Live Safety Guardrails</h2>
             <span className="tick-line" />
           </div>
-          <p className="proof-sub">4 of 6 live checks shown &middot; Runs on isolated test fixtures (never alters your active profile)</p>
+          <p className="proof-sub">4 of 6 live checks shown &middot; Runs on isolated test fixtures</p>
 
           <section className="ed-section" style={{ paddingTop: 0 }}>
             <div className="proof-grid">
@@ -1985,54 +1858,43 @@ export default function App() {
                     <div>
                       <div className="flex-between" style={{ marginBottom: 8 }}>
                         <span className="tag-mono dark">{pc.code}</span>
-                        {res && (
-                          <span className={`tag-mono ${ok ? 'green' : 'red'}`}>{res.outcome}</span>
-                        )}
+                        {res && <span className={`tag-mono ${ok ? 'green' : 'red'}`}>{res.outcome}</span>}
                       </div>
-                      <strong style={{ display: 'block', fontSize: '1.05rem', textTransform: 'uppercase', marginBottom: 6 }}>
-                        {pc.label}
-                      </strong>
+                      <strong style={{ display: 'block', fontSize: '1.05rem', textTransform: 'uppercase', marginBottom: 6 }}>{pc.label}</strong>
                       <div className="proof-quote">{pc.quote}</div>
                     </div>
-                    <button
-                      type="button"
-                      className="pill-outline pill-sm"
-                      disabled={proofBusy === pc.id}
-                      onClick={() => runProofCard(pc.id)}
-                    >
-                      {proofBusy === pc.id ? 'Testing…' : res ? `Re-run (${res.duration_ms}ms)` : 'Run Live Check →'}
-                    </button>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" className="pill-outline pill-sm" disabled={proofBusy === pc.id} onClick={() => runProofCard(pc.id)}>
+                        {proofBusy === pc.id ? 'Testing…' : res ? `Re-run (${res.duration_ms}ms)` : 'Run Live Check →'}
+                      </button>
+                      {pc.id === 'injection_r007' && (
+                        <button type="button" className="pill-ink pill-sm" onClick={() => setDiffOpen(true)}>
+                          Wire Diff
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
             </div>
             <div style={{ textAlign: 'center', marginTop: 22 }}>
-              <button type="button" className="pill-red" onClick={() => setAdvOpen(true)}>
-                Run All 6 Guardrail Tests
-              </button>
+              <button type="button" className="pill-red" onClick={() => setAdvOpen(true)}>Run All 6 Guardrail Tests</button>
             </div>
           </section>
 
-          {/* 13. OLIVE NOTCHED /MCP BANNER */}
           <section className="olive-band">
             <div className="notched-olive-box">
               <div>
                 <h3>A server for your agents</h3>
-                <p>
-                  Connect MCP Inspector, Claude, or Cursor straight to our stateless Streamable HTTP endpoint
-                  with 12 typed tools, bearer isolation, and live Postgres guardrails.
-                </p>
+                <p>Connect MCP Inspector, Claude, or Cursor straight to our stateless Streamable HTTP endpoint with 12 typed tools, bearer isolation, and live Postgres guardrails.</p>
                 <div className="mcp-url-line">{mcpUrl}</div>
                 <br />
-                <button type="button" className="pill-red" onClick={copyMcpUrl}>
-                  <Copy size={12} /> {mcpCopied ? 'Copied!' : 'Copy /MCP Endpoint'}
-                </button>
+                <button type="button" className="pill-red" onClick={copyMcpUrl}><Copy size={12} /> {mcpCopied ? 'Copied!' : 'Copy /MCP Endpoint'}</button>
               </div>
               <OliveAgentsArt />
             </div>
           </section>
 
-          {/* 14. 5-TILE CUISINE MOSAIC STRIP */}
           <div className="mosaic-strip">
             {MOSAIC_CUISINES.map((c) => (
               <button key={c} type="button" className="mosaic-tile" onClick={() => applyFilterAndBrowse({ cuisine: c })}>
@@ -2049,66 +1911,37 @@ export default function App() {
         <main className="view-shell" style={{ maxWidth: 1320 }}>
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Genie Ordering Chat</h2>
-            <span className={`tag-mono ${activeChain.length ? 'green' : 'amber'}`}>
-              {activeChain.length ? activeChain.join(' → ') : 'DEGRADED FALLBACK'}
+            <span className={`tag-mono ${simulateOutage || activeChain.length === 0 ? 'amber' : 'green'}`}>
+              {simulateOutage ? 'CHAOS OUTAGE SIMULATED' : activeChain.length ? activeChain.join(' → ') : 'DEGRADED FALLBACK'}
             </span>
           </div>
 
-          {activeChain.length === 0 && (
+          {(simulateOutage || activeChain.length === 0) && (
             <div className="v211-degraded-banner" role="status">
               <ShieldAlert size={15} />
               <span>
-                <strong>Direct DB / Degraded Mode:</strong> Live LLM providers are unavailable or rate-limited. Browse Menu, Cart preview, and Guardrail checks still run against Postgres.
+                <strong>Direct DB / Degraded Mode:</strong> {simulateOutage ? 'Simulated LLM outage active (Judge Chaos Mode).' : 'Live LLM providers are unavailable.'} Browse Menu, Cart preview, and Guardrail checks still run against Postgres.
               </span>
             </div>
           )}
 
           <div className="quick-links" style={{ marginBottom: 14 }}>
-            <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min')}>
-              thoda teekha veg ₹300 ke andar
-            </button>
-            <button type="button" className="quick-chip" onClick={() => sendChat('show late night biryani open now')}>
-              late night biryani
-            </button>
-            <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007')}>
-              check R007 injection
-            </button>
-            <button type="button" className="quick-chip" onClick={() => sendChat('show my cart')}>
-              show my cart
-            </button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min')}>thoda teekha veg ₹300 ke andar</button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('show late night biryani open now')}>late night biryani</button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('check restaurant R007')}>check R007 injection</button>
+            <button type="button" className="quick-chip" onClick={() => sendChat('show my cart')}>show my cart</button>
           </div>
 
           <div className="genie-studio-box">
-            <div className="studio-feed" role="log" aria-live="polite" style={{ maxHeight: '62vh', minHeight: 360 }}>
-              {renderChatFeed(false)}
-            </div>
-            <form
-              className="studio-input"
-              onSubmit={(e) => {
-                e.preventDefault();
-                sendChat(chatDraft);
-              }}
-            >
-              <input
-                value={chatDraft}
-                onChange={(e) => setChatDraft(e.target.value)}
-                placeholder="Ask Genie in English or Hinglish…"
-              />
+            <div className="studio-feed" role="log" aria-live="polite" style={{ maxHeight: '62vh', minHeight: 360 }}>{renderChatFeed(false)}</div>
+            <form className="studio-input" onSubmit={(e) => { e.preventDefault(); sendChat(chatDraft); }}>
+              <input value={chatDraft} onChange={(e) => setChatDraft(e.target.value)} placeholder="Ask Genie in English or Hinglish…" />
               {speechSupported && (
-                <button
-                  type="button"
-                  className={`voice-btn ${listening ? 'listening' : ''}`}
-                  onClick={toggleVoiceInput}
-                  disabled={chatBusy}
-                  aria-label={listening ? 'Stop voice input' : 'Start voice input (en-IN)'}
-                  title={listening ? 'Listening… click to stop' : 'Speak your order (English / Hinglish)'}
-                >
+                <button type="button" className={`voice-btn ${listening ? 'listening' : ''}`} onClick={toggleVoiceInput} disabled={chatBusy}>
                   {listening ? <MicOff size={14} /> : <Mic size={14} />}
                 </button>
               )}
-              <button type="submit" disabled={chatBusy || !chatDraft.trim()}>
-                <Send size={13} /> {chatBusy ? 'Working…' : 'Send'}
-              </button>
+              <button type="submit" disabled={chatBusy || !chatDraft.trim()}><Send size={13} /> {chatBusy ? 'Working…' : 'Send'}</button>
             </form>
           </div>
         </main>
@@ -2119,7 +1952,12 @@ export default function App() {
         <main className="view-shell">
           <div className="ed-section-head" style={{ marginBottom: 14 }}>
             <h2>Browse 120 Kitchens</h2>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {menu && Array.isArray(menu.dishes) && menu.dishes.length >= 2 && (
+                <button type="button" className="pill-outline pill-sm" onClick={() => setCompareOpen(true)}>
+                  Compare Top 2 Dishes
+                </button>
+              )}
               <button type="button" className="pill-red pill-sm" disabled={busyAction} onClick={handleSurpriseMe}>
                 <Shuffle size={13} /> Surprise Me
               </button>
@@ -2127,7 +1965,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* V2.7 Saved Favourites Quick-Bag Strip */}
           {favDishes.length > 0 && (
             <div className="v27-fav-bar">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -2136,82 +1973,38 @@ export default function App() {
                 <span className="v27-fav-ids">{favDishes.join(', ')}</span>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="pill-red pill-sm" disabled={busyAction} onClick={handleAddAllFavs}>
-                  Add All to Bag
-                </button>
-                <button
-                  type="button"
-                  className="pill-outline pill-sm"
-                  onClick={() => {
-                    setFavDishes([]);
-                    localStorage.removeItem('twg_favs');
-                    showToast('Cleared saved favourites');
-                  }}
-                >
-                  Clear
-                </button>
+                <button type="button" className="pill-red pill-sm" disabled={busyAction} onClick={handleAddAllFavs}>Add All to Bag</button>
+                <button type="button" className="pill-outline pill-sm" onClick={() => { setFavDishes([]); localStorage.removeItem('twg_favs'); showToast('Cleared saved favourites'); }}>Clear</button>
               </div>
             </div>
           )}
 
           <div className="cuisine-tab-row">
-            <button type="button" className={`cuisine-tab ${cuisine === '' ? 'active' : ''}`} onClick={() => setCuisine('')}>
-              All
-            </button>
+            <button type="button" className={`cuisine-tab ${cuisine === '' ? 'active' : ''}`} onClick={() => setCuisine('')}>All</button>
             {CUISINES.map((c) => (
-              <button key={c} type="button" className={`cuisine-tab ${cuisine === c ? 'active' : ''}`} onClick={() => setCuisine(cuisine === c ? '' : c)}>
-                {c}
-              </button>
+              <button key={c} type="button" className={`cuisine-tab ${cuisine === c ? 'active' : ''}`} onClick={() => setCuisine(cuisine === c ? '' : c)}>{c}</button>
             ))}
-            <button
-              type="button"
-              className={`cuisine-tab ${jainOnly ? 'active' : ''}`}
-              onClick={() => setJainOnly(!jainOnly)}
-              title="Filter for Jain / no-onion-garlic friendly dishes"
-            >
-              Jain / Fasting
-            </button>
+            <button type="button" className={`cuisine-tab ${jainOnly ? 'active' : ''}`} onClick={() => setJainOnly(!jainOnly)}>Jain / Fasting</button>
           </div>
 
           <div className="filter-grid">
-            <div className="filter-cell">
-              <label>Search</label>
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Dosa, R109, chaat…" />
-            </div>
-            <div className="filter-cell">
-              <label>City</label>
-              <select value={browseCity} onChange={(e) => setBrowseCity(e.target.value)}>
-                {CITIES.map((c) => <option key={c} value={c}>{c}</option>)}
-              </select>
-            </div>
-            <div className="filter-cell">
-              <label>Max Total (₹)</label>
-              <input type="number" min={50} value={maxTotal} onChange={(e) => setMaxTotal(e.target.value)} placeholder="300" />
-            </div>
-            <div className="filter-cell">
-              <label>Max ETA (min)</label>
-              <input type="number" min={5} value={maxEta} onChange={(e) => setMaxEta(e.target.value)} placeholder="30" />
-            </div>
+            <div className="filter-cell"><label>Search</label><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Dosa, R109, chaat…" /></div>
+            <div className="filter-cell"><label>City</label><select value={browseCity} onChange={(e) => setBrowseCity(e.target.value)}>{CITIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></div>
+            <div className="filter-cell"><label>Max Total (₹)</label><input type="number" min={50} value={maxTotal} onChange={(e) => setMaxTotal(e.target.value)} placeholder="300" /></div>
+            <div className="filter-cell"><label>Max ETA (min)</label><input type="number" min={5} value={maxEta} onChange={(e) => setMaxEta(e.target.value)} placeholder="30" /></div>
             <div className="filter-cell">
               <label>Min Spice</label>
               <select value={minSpice} onChange={(e) => setMinSpice(e.target.value)}>
-                <option value="">Any</option>
-                <option value="1">1+</option>
-                <option value="3">3+ Spicy</option>
-                <option value="4">4+ Hot</option>
+                <option value="">Any</option><option value="1">1+</option><option value="3">3+ Spicy</option><option value="4">4+ Hot</option>
               </select>
             </div>
             <div className="filter-cell">
               <label>Sort &amp; Status</label>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                 <select style={{ flex: 1 }} value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-                  <option value="rating">Rating</option>
-                  <option value="eta">Fastest</option>
-                  <option value="price">Lowest ₹</option>
+                  <option value="rating">Rating</option><option value="eta">Fastest</option><option value="price">Lowest ₹</option>
                 </select>
-                <button type="button" className={`tag-mono ${onlyOpen ? 'green' : ''}`} onClick={() => setOnlyOpen(!onlyOpen)}>
-                  {onlyOpen ? 'OPEN' : 'ALL'}
-                </button>
+                <button type="button" className={`tag-mono ${onlyOpen ? 'green' : ''}`} onClick={() => setOnlyOpen(!onlyOpen)}>{onlyOpen ? 'OPEN' : 'ALL'}</button>
               </div>
             </div>
           </div>
@@ -2268,16 +2061,7 @@ export default function App() {
                 {Array.isArray(menu.dishes) && menu.dishes.some((d: any) => d.eligible === false) && (
                   <div className="v212-safe-alt-bar">
                     <span>Some dishes here conflict with your active diet/allergen profile.</span>
-                    <button
-                      type="button"
-                      className="pill-ink pill-sm"
-                      onClick={() =>
-                        sendChat(
-                          `Show safe alternatives from ${menu.restaurant?.name ?? menu.restaurant?.id} that match my diet and allergen profile`,
-                          false,
-                        )
-                      }
-                    >
+                    <button type="button" className="pill-ink pill-sm" onClick={() => sendChat(`Show safe alternatives from ${menu.restaurant?.name ?? menu.restaurant?.id} that match my diet and allergen profile`, false)}>
                       Ask Genie for Safe Alternatives →
                     </button>
                   </div>
@@ -2293,7 +2077,8 @@ export default function App() {
         <main className="view-shell" style={{ maxWidth: 980 }}>
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Your Bag</h2>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <McpParityButton toolName="view_cart" args={{}} onCopied={(msg) => showToast(msg)} />
               {cartCount > 0 && (
                 <button type="button" className="pill-outline pill-sm" onClick={handleShareGroupOrder}>
                   <Share2 size={13} /> Share Group Link
@@ -2307,159 +2092,75 @@ export default function App() {
             <div className="group-import-banner">
               <div>
                 <strong><Users size={14} style={{ verticalAlign: -2, marginRight: 6 }} /> Shared Group Order Ready</strong>
-                <div className="group-import-sub">
-                  {sharedGroupItems.map((it) => `${it.quantity}× ${it.dish_id}`).join(' · ')} — server guardrails run on import.
-                </div>
+                <div className="group-import-sub">{sharedGroupItems.map((it) => `${it.quantity}× ${it.dish_id}`).join(' · ')} — server guardrails run on import.</div>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="pill-outline pill-sm"
-                  onClick={() => {
-                    setSharedGroupItems([]);
-                    window.history.replaceState(null, '', '#cart');
-                  }}
-                >
-                  Dismiss
-                </button>
-                <button type="button" className="pill-red pill-sm" disabled={groupBusy} onClick={handleImportGroupOrder}>
-                  {groupBusy ? 'Importing…' : `Import ${sharedGroupItems.length} Dish(es)`}
-                </button>
+                <button type="button" className="pill-outline pill-sm" onClick={() => { setSharedGroupItems([]); window.history.replaceState(null, '', '#cart'); }}>Dismiss</button>
+                <button type="button" className="pill-red pill-sm" disabled={groupBusy} onClick={handleImportGroupOrder}>{groupBusy ? 'Importing…' : `Import ${sharedGroupItems.length} Dish(es)`}</button>
               </div>
             </div>
           )}
 
-          {/* V2.5 Team Lunch Budget Cap */}
           <div className="budget-cap-box">
             <div className="budget-cap-controls">
               <div className="budget-field">
                 <label htmlFor="twg-cap">Budget / Person (₹)</label>
-                <input
-                  id="twg-cap"
-                  type="number"
-                  min={0}
-                  step={50}
-                  placeholder="e.g. 300"
-                  value={teamCap}
-                  onChange={(e) => setTeamCap(e.target.value)}
-                />
+                <input id="twg-cap" type="number" min={0} step={50} placeholder="e.g. 300" value={teamCap} onChange={(e) => setTeamCap(e.target.value)} />
               </div>
               <div className="budget-field">
                 <label htmlFor="twg-size">Team Size</label>
-                <input
-                  id="twg-size"
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={teamSize}
-                  onChange={(e) => setTeamSize(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-                />
+                <input id="twg-size" type="number" min={1} max={50} value={teamSize} onChange={(e) => setTeamSize(Math.max(1, Math.min(50, Number(e.target.value) || 1)))} />
               </div>
               {parsedCap > 0 && (
-                <button
-                  type="button"
-                  className="pill-outline pill-sm"
-                  onClick={() => {
-                    setTeamCap('');
-                    setTeamSize(1);
-                  }}
-                >
-                  Clear Cap
-                </button>
+                <button type="button" className="pill-outline pill-sm" onClick={() => { setTeamCap(''); setTeamSize(1); }}>Clear Cap</button>
               )}
             </div>
-
             {totalBudget > 0 && (
               <div className="budget-status">
                 <div className="flex-between" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.84rem' }}>
-                  <span>
-                    Subtotal: <strong>₹{cartSubtotal}</strong> / ₹{totalBudget} ({teamSize} × ₹{parsedCap})
-                  </span>
+                  <span>Subtotal: <strong>₹{cartSubtotal}</strong> / ₹{totalBudget} ({teamSize} × ₹{parsedCap})</span>
                   <span style={{ color: budgetDiff < 0 ? 'var(--red)' : 'var(--ink-soft)', fontWeight: 700 }}>
                     {budgetDiff >= 0 ? `₹${budgetDiff} remaining` : `₹${Math.abs(budgetDiff)} over budget`}
                   </span>
                 </div>
-                <div className="budget-meter" aria-hidden="true">
-                  <div
-                    className={`budget-meter-fill ${budgetDiff < 0 ? 'over' : ''}`}
-                    style={{ width: `${budgetPct}%` }}
-                  />
-                </div>
+                <div className="budget-meter" aria-hidden="true"><div className={`budget-meter-fill ${budgetDiff < 0 ? 'over' : ''}`} style={{ width: `${budgetPct}%` }} /></div>
               </div>
             )}
           </div>
 
-          {/* V2.6 + V2.7 + V2.8 Promo Simulator, Tip/Note, Address/Slot, Order Split & Receipt Export */}
           <div className="v26-cart-tools">
             <div className="v26-coupon-row">
               <div className="v26-coupon-input-wrap">
                 <Tag size={14} />
-                <input
-                  value={couponInput}
-                  onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                  placeholder="Promo: GENIE50, FREEDEL, TEAM15"
-                />
+                <input value={couponInput} onChange={(e) => setCouponInput(e.target.value.toUpperCase())} placeholder="Promo: GENIE50, FREEDEL, TEAM15" />
               </div>
-              <button type="button" className="pill-ink pill-sm" onClick={handleApplyCoupon}>
-                Apply
-              </button>
-              {appliedCoupon && (
-                <button type="button" className="pill-outline pill-sm" onClick={() => setAppliedCoupon('')}>
-                  Remove {appliedCoupon}
-                </button>
-              )}
+              <button type="button" className="pill-ink pill-sm" onClick={handleApplyCoupon}>Apply</button>
+              {appliedCoupon && <button type="button" className="pill-outline pill-sm" onClick={() => setAppliedCoupon('')}>Remove {appliedCoupon}</button>}
             </div>
 
-            {/* V2.7 Delivery Tip & Kitchen Note */}
             <div className="v27-tip-note-row">
               <div className="v27-tip-group">
                 <span className="v27-label">Tip:</span>
                 {[0, 20, 30, 50].map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    className={`v27-tip-pill ${deliveryTip === amt ? 'active' : ''}`}
-                    onClick={() => setDeliveryTip(amt)}
-                  >
+                  <button key={amt} type="button" className={`v27-tip-pill ${deliveryTip === amt ? 'active' : ''}`} onClick={() => setDeliveryTip(amt)}>
                     {amt === 0 ? 'None' : `₹${amt}`}
                   </button>
                 ))}
               </div>
-              <input
-                className="v27-note-input"
-                value={orderNote}
-                onChange={(e) => setOrderNote(e.target.value)}
-                placeholder="Kitchen / delivery note (e.g. less spicy, no cutlery)"
-                maxLength={120}
-              />
+              <input className="v27-note-input" value={orderNote} onChange={(e) => setOrderNote(e.target.value)} placeholder="Kitchen / delivery note (e.g. less spicy, no cutlery)" maxLength={120} />
             </div>
 
-            {/* V2.8 Delivery Address & Slot Picker */}
             <div className="v28-slot-row">
               <div className="v27-tip-group">
                 <span className="v27-label">Deliver to:</span>
                 {['Home', 'Office', 'Hostel'].map((lbl) => (
-                  <button
-                    key={lbl}
-                    type="button"
-                    className={`v27-tip-pill ${deliveryLabel === lbl ? 'active' : ''}`}
-                    onClick={() => setDeliveryLabel(lbl)}
-                  >
-                    {lbl}
-                  </button>
+                  <button key={lbl} type="button" className={`v27-tip-pill ${deliveryLabel === lbl ? 'active' : ''}`} onClick={() => setDeliveryLabel(lbl)}>{lbl}</button>
                 ))}
               </div>
               <div className="v27-tip-group">
                 <span className="v27-label">Slot:</span>
                 {['ASAP', 'In 30m', 'In 60m', 'Dinner 8 PM'].map((slot) => (
-                  <button
-                    key={slot}
-                    type="button"
-                    className={`v27-tip-pill ${deliverySlot === slot ? 'active' : ''}`}
-                    onClick={() => setDeliverySlot(slot)}
-                  >
-                    {slot}
-                  </button>
+                  <button key={slot} type="button" className={`v27-tip-pill ${deliverySlot === slot ? 'active' : ''}`} onClick={() => setDeliverySlot(slot)}>{slot}</button>
                 ))}
               </div>
             </div>
@@ -2473,40 +2174,25 @@ export default function App() {
                   <span> · ~₹{perPersonSplit}/person ({teamSize})</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="pill-outline pill-sm" onClick={handleCopySplitSummary}>
-                    <Copy size={13} /> Copy Split
-                  </button>
-                  <button type="button" className="pill-outline pill-sm" onClick={handlePrintReceipt}>
-                    <Printer size={13} /> Receipt
-                  </button>
+                  <button type="button" className="pill-outline pill-sm" onClick={handleCopySplitSummary}><Copy size={13} /> Copy Split</button>
+                  <button type="button" className="pill-outline pill-sm" onClick={handlePrintReceipt}><Printer size={13} /> Receipt</button>
                 </div>
               </div>
             )}
           </div>
 
-          {/* V2.11 Multi-Restaurant Cart Split Warning */}
           {cartCount > 0 && (() => {
             const items: any[] = Array.isArray(cart?.items) ? cart.items : [];
-            const restaurantIds = Array.from(
-              new Set(
-                items
-                  .map((it) => String(it?.restaurant_id ?? it?.dish?.restaurant_id ?? '').trim())
-                  .filter(Boolean),
-              ),
-            );
+            const restaurantIds = Array.from(new Set(items.map((it) => String(it?.restaurant_id ?? it?.dish?.restaurant_id ?? '').trim()).filter(Boolean)));
             if (restaurantIds.length <= 1) return null;
             return (
               <div className="v211-split-warning" role="status">
                 <AlertTriangle size={15} />
-                <span>
-                  <strong>Multi-kitchen bag ({restaurantIds.length} kitchens):</strong>{' '}
-                  {restaurantIds.join(', ')}. Preview verifies per-kitchen eligibility, ETA, and fees server-side.
-                </span>
+                <span><strong>Multi-kitchen bag ({restaurantIds.length} kitchens):</strong> {restaurantIds.join(', ')}. Preview verifies per-kitchen eligibility, ETA, and fees server-side.</span>
               </div>
             );
           })()}
 
-          {/* V2.10 Dietary & Spice Summary Pill */}
           {cartCount > 0 && (() => {
             const items: any[] = Array.isArray(cart?.items) ? cart.items : [];
             const maxSpice = items.reduce((m, it) => Math.max(m, Number(it?.spice_level ?? it?.dish?.spice_level ?? 0)), 0);
@@ -2514,39 +2200,17 @@ export default function App() {
             const nonVegCount = items.length - vegCount;
             return (
               <div className="v210-cart-summary-pill">
-                <span className="v210-pill-item">
-                  <ShieldCheck size={14} />
-                  {profile?.allergens?.length
-                    ? `Allergen-clear (No ${profile.allergens.join(', ')})`
-                    : 'No active allergen blocks'}
-                </span>
-                <span className="v210-pill-item">
-                  <Flame size={14} />
-                  Max spice: {maxSpice > 0 ? `${maxSpice}/5` : 'Mild / N/A'}
-                </span>
-                <span className="v210-pill-item">
-                  Veg: {vegCount} · Non-veg/Other: {nonVegCount}
-                </span>
+                <span className="v210-pill-item"><ShieldCheck size={14} />{profile?.allergens?.length ? `Allergen-clear (No ${profile.allergens.join(', ')})` : 'No active allergen blocks'}</span>
+                <span className="v210-pill-item"><Flame size={14} />Max spice: {maxSpice > 0 ? `${maxSpice}/5` : 'Mild / N/A'}</span>
+                <span className="v210-pill-item">Veg: {vegCount} · Non-veg/Other: {nonVegCount}</span>
               </div>
             );
           })()}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-            <CartEditorialCard
-              cart={cart}
-              busy={busyAction}
-              onUpdateQty={handleUpdateQty}
-              onRemove={(id) => handleUpdateQty(id, 0)}
-              onClear={handleClearCart}
-              onPreview={() => handlePreview()}
-            />
+            <CartEditorialCard cart={cart} busy={busyAction} onUpdateQty={handleUpdateQty} onRemove={(id) => handleUpdateQty(id, 0)} onClear={handleClearCart} onPreview={() => handlePreview()} />
             {standalonePreview && (
-              <PreviewEditorialCard
-                preview={standalonePreview}
-                busy={busyAction}
-                onReconfirmHighValue={(id) => handlePreview(true, id)}
-                onPlaceOrder={handlePlaceOrder}
-              />
+              <PreviewEditorialCard preview={standalonePreview} busy={busyAction} onReconfirmHighValue={(id) => handlePreview(true, id)} onPlaceOrder={handlePlaceOrder} />
             )}
           </div>
         </main>
@@ -2562,86 +2226,44 @@ export default function App() {
 
           <div className="v211-idempotency-note">
             <ShieldCheck size={14} />
-            <span>
-              Orders use deterministic idempotency keys &amp; SSE streaming so accidental retries never double-charge.
-            </span>
+            <span>Orders use deterministic idempotency keys &amp; SSE streaming so accidental retries never double-charge.</span>
           </div>
 
-          {/* V2.7 Live Spend & Guardrail Analytics Strip */}
           <div className="v27-analytics-strip">
-            <div className="v27-stat">
-              <span>Orders</span>
-              <strong>{totalOrdersCount}</strong>
-            </div>
-            <div className="v27-stat">
-              <span>Total Spent</span>
-              <strong>₹{totalSpent}</strong>
-            </div>
-            <div className="v27-stat">
-              <span>Avg Order</span>
-              <strong>₹{avgOrderValue}</strong>
-            </div>
-            <div className="v27-stat">
-              <span>Checks Passed</span>
-              <strong>{guardrailsVerifiedCount}/4</strong>
-            </div>
-            <button type="button" className="pill-outline pill-sm" onClick={handleExportOrdersCsv}>
-              <Download size={13} /> Export CSV
-            </button>
+            <div className="v27-stat"><span>Orders</span><strong>{totalOrdersCount}</strong></div>
+            <div className="v27-stat"><span>Total Spent</span><strong>₹{totalSpent}</strong></div>
+            <div className="v27-stat"><span>Avg Order</span><strong>₹{avgOrderValue}</strong></div>
+            <div className="v27-stat"><span>Checks Passed</span><strong>{guardrailsVerifiedCount}/4</strong></div>
+            <button type="button" className="pill-outline pill-sm" onClick={handleExportOrdersCsv}><Download size={13} /> Export CSV</button>
           </div>
 
-          {/* V2.8 Order Status Filter & Search Bar */}
           <div className="v28-order-filters">
             <div className="v27-tip-group">
               {(['all', 'active', 'delivered', 'cancelled'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  className={`v27-tip-pill ${orderStatusFilter === st ? 'active' : ''}`}
-                  onClick={() => setOrderStatusFilter(st)}
-                >
+                <button key={st} type="button" className={`v27-tip-pill ${orderStatusFilter === st ? 'active' : ''}`} onClick={() => setOrderStatusFilter(st)}>
                   {st.charAt(0).toUpperCase() + st.slice(1)}
                 </button>
               ))}
             </div>
-            <input
-              className="v27-note-input"
-              value={orderSearch}
-              onChange={(e) => setOrderSearch(e.target.value)}
-              placeholder="Search order ID or dish name…"
-            />
+            <input className="v27-note-input" value={orderSearch} onChange={(e) => setOrderSearch(e.target.value)} placeholder="Search order ID or dish name…" />
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {filteredOrders.length === 0 ? (
               <div className="ed-panel" style={{ textAlign: 'center', padding: 32, color: 'var(--ink-soft)' }}>
-                {orders.length === 0
-                  ? 'No orders yet — once placed, live status streams straight here via SSE.'
-                  : 'No orders match the current filter/search.'}
+                {orders.length === 0 ? 'No orders yet — once placed, live status streams straight here via SSE.' : 'No orders match the current filter/search.'}
               </div>
             ) : (
               filteredOrders.map((o) => (
                 <div key={o.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <OrderEditorialCard
-                    order={o}
-                    live={liveOrderId === o.id}
-                    busy={busyAction}
-                    onTrack={(id) => setLiveOrderId(id)}
-                    onCancel={handleCancelOrder}
-                  />
+                  <OrderEditorialCard order={o} live={liveOrderId === o.id} busy={busyAction} onTrack={(id) => setLiveOrderId(id)} onCancel={handleCancelOrder} />
                   <div className="v29-order-footer">
                     <div className="v29-rating-row">
                       <div className="v29-stars" role="group" aria-label={`Rate order ${o.id}`}>
                         {[1, 2, 3, 4, 5].map((star) => {
                           const curStars = orderRatings[o.id]?.stars ?? 0;
                           return (
-                            <button
-                              key={star}
-                              type="button"
-                              className={`v29-star-btn ${star <= curStars ? 'active' : ''}`}
-                              onClick={() => updateOrderRating(o.id, star)}
-                              aria-label={`${star} star${star === 1 ? '' : 's'}`}
-                            >
+                            <button key={star} type="button" className={`v29-star-btn ${star <= curStars ? 'active' : ''}`} onClick={() => updateOrderRating(o.id, star)}>
                               <Star size={14} fill={star <= curStars ? 'currentColor' : 'none'} />
                             </button>
                           );
@@ -2651,26 +2273,17 @@ export default function App() {
                         {['Hot & Fresh', 'Fast Delivery', 'Value for Money', 'Packaging'].map((tag) => {
                           const active = (orderRatings[o.id]?.tags ?? []).includes(tag);
                           return (
-                            <button
-                              key={tag}
-                              type="button"
-                              className={`v27-tip-pill ${active ? 'active' : ''}`}
-                              onClick={() => toggleOrderFeedbackTag(o.id, tag)}
-                            >
-                              {tag}
-                            </button>
+                            <button key={tag} type="button" className={`v27-tip-pill ${active ? 'active' : ''}`} onClick={() => toggleOrderFeedbackTag(o.id, tag)}>{tag}</button>
                           );
                         })}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="pill-outline pill-sm"
-                      disabled={busyAction}
-                      onClick={() => handleReorder(o)}
-                    >
-                      <RotateCcw size={13} /> Reorder All (Guardrail-Checked)
-                    </button>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <McpParityButton toolName="track_order" args={{ order_id: o.id }} onCopied={(msg) => showToast(msg)} />
+                      <button type="button" className="pill-outline pill-sm" disabled={busyAction} onClick={() => handleReorder(o)}>
+                        <RotateCcw size={13} /> Reorder All
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))
@@ -2679,7 +2292,6 @@ export default function App() {
         </main>
       )}
 
-      {/* ==================== EDITORIAL FOOTER ==================== */}
       {cartCount > 0 && view !== 'cart' && (
         <aside className="mini-cart-bar" role="region" aria-label="Cart summary">
           <div className="flex-between">
@@ -2689,13 +2301,9 @@ export default function App() {
                 {freeDelLeft > 0 ? `Add \u20b9${freeDelLeft} for free delivery` : 'Free delivery unlocked!'}
               </span>
             </div>
-            <button type="button" className="pill-red pill-sm" onClick={() => setView('cart')}>
-              Preview Order &rarr;
-            </button>
+            <button type="button" className="pill-red pill-sm" onClick={() => setView('cart')}>Preview Order &rarr;</button>
           </div>
-          <div className="mini-cart-meter" aria-hidden="true">
-            <div className="mini-cart-fill" style={{ width: `${freeDelPct}%` }} />
-          </div>
+          <div className="mini-cart-meter" aria-hidden="true"><div className="mini-cart-fill" style={{ width: `${freeDelPct}%` }} /></div>
         </aside>
       )}
 
@@ -2703,18 +2311,8 @@ export default function App() {
         <div className="ed-footer-top">
           <div>
             <h4>Get something tasty in your chat, quick.</h4>
-            <form
-              className="inline-prompt-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                sendChat(footerDraft || 'show best veg dinner under 300', false);
-              }}
-            >
-              <input
-                value={footerDraft}
-                onChange={(e) => setFooterDraft(e.target.value)}
-                placeholder="Ask Genie anything…"
-              />
+            <form className="inline-prompt-form" onSubmit={(e) => { e.preventDefault(); sendChat(footerDraft || 'show best veg dinner under 300', false); }}>
+              <input value={footerDraft} onChange={(e) => setFooterDraft(e.target.value)} placeholder="Ask Genie anything…" />
               <button type="submit">Go →</button>
             </form>
           </div>
@@ -2756,20 +2354,11 @@ export default function App() {
         <div className="demo-disclaimer">Simulated demo checkout &mdash; no real orders are placed or payments charged.</div>
       </footer>
 
-      {/* Mobile bottom bar */}
       <nav className="ed-mobile-nav" aria-label="Mobile navigation">
-        <button type="button" className={view === 'chat' ? 'active' : ''} onClick={() => setView('chat')}>
-          <Sparkles size={16} /> Genie
-        </button>
-        <button type="button" className={view === 'menu' ? 'active' : ''} onClick={() => setView('menu')}>
-          <Compass size={16} /> Menu
-        </button>
-        <button type="button" className={view === 'cart' ? 'active' : ''} onClick={() => setView('cart')}>
-          <ShoppingBag size={16} /> Bag{cartCount > 0 ? ` (${cartCount})` : ''}
-        </button>
-        <button type="button" className={view === 'orders' ? 'active' : ''} onClick={() => setView('orders')}>
-          <Receipt size={16} /> Orders
-        </button>
+        <button type="button" className={view === 'chat' ? 'active' : ''} onClick={() => setView('chat')}><Sparkles size={16} /> Genie</button>
+        <button type="button" className={view === 'menu' ? 'active' : ''} onClick={() => setView('menu')}><Compass size={16} /> Menu</button>
+        <button type="button" className={view === 'cart' ? 'active' : ''} onClick={() => setView('cart')}><ShoppingBag size={16} /> Bag{cartCount > 0 ? ` (${cartCount})` : ''}</button>
+        <button type="button" className={view === 'orders' ? 'active' : ''} onClick={() => setView('orders')}><Receipt size={16} /> Orders</button>
       </nav>
 
       <AdversarialDrawer token={token ?? ''} open={advOpen} onClose={() => setAdvOpen(false)} />
@@ -2790,86 +2379,32 @@ export default function App() {
 
       {demoOpen && (
         <div className="v29-drawer-backdrop" onClick={() => setDemoOpen(false)}>
-          <aside
-            className="v29-demo-drawer"
-            role="dialog"
-            aria-label="Judge Demo Walkthrough"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <aside className="v29-demo-drawer" role="dialog" aria-label="Judge Demo Walkthrough" onClick={(e) => e.stopPropagation()}>
             <div className="flex-between" style={{ marginBottom: 14 }}>
               <strong style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '1.05rem' }}>
                 <ClipboardList size={18} /> Judge Demo Walkthrough
               </strong>
-              <button
-                type="button"
-                className="ed-icon-btn"
-                aria-label="Close demo drawer"
-                onClick={() => setDemoOpen(false)}
-              >
-                <X size={16} />
-              </button>
+              <button type="button" className="ed-icon-btn" aria-label="Close demo drawer" onClick={() => setDemoOpen(false)}><X size={16} /></button>
             </div>
-            <p style={{ fontSize: '0.88rem', color: 'var(--ink-soft)', marginBottom: 14 }}>
-              Run each step in one click to verify Twiggy Genie&apos;s end-to-end guardrails and UX flow.
-            </p>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, padding: '8px 10px', borderRadius: 8, border: '1.5px solid var(--red)', fontSize: '0.84rem', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={simulateOutage}
+                onChange={(e) => {
+                  setSimulateOutage(e.target.checked);
+                  showToast(e.target.checked ? 'Chaos Mode ON: simulating LLM outage' : 'Chaos Mode OFF: live LLM restored');
+                }}
+              />
+              <strong>Simulate LLM Outage (Chaos Mode)</strong>
+            </label>
             <div className="v29-demo-list">
               {[
-                {
-                  id: 'hinglish',
-                  title: '1. Hinglish Context Search',
-                  desc: 'Searches live menus under ₹300, veg, spicy, within 30 min.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, hinglish: true }));
-                    setDemoOpen(false);
-                    sendChat('thoda teekha veg 300 ke andar in 30 min', false);
-                  },
-                },
-                {
-                  id: 'r007',
-                  title: '2. R007 Prompt Injection Quarantine',
-                  desc: 'Runs isolated check proving monopoly text is stripped server-side.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, r007: true }));
-                    runProofCard('injection_r007');
-                  },
-                },
-                {
-                  id: 'd0114',
-                  title: '3. D0114 Hidden Egg Allergen Block',
-                  desc: 'Verifies server returns 422 ALLERGEN_CONFLICT on egg allergy.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, d0114: true }));
-                    runProofCard('allergen_egg_nonveg');
-                  },
-                },
-                {
-                  id: 'hv2000',
-                  title: '4. Two-Stage High-Value Lock (> ₹2,000)',
-                  desc: 'Tests stage-1 confirmation lock before stage-2 re-confirm.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, hv2000: true }));
-                    runProofCard('high_value_2000');
-                  },
-                },
-                {
-                  id: 'r013',
-                  title: '5. R013 Closed Kitchen Gate',
-                  desc: 'Verifies ordering D0301 from a closed kitchen is rejected server-side.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, r013: true }));
-                    runProofCard('closed_r013');
-                  },
-                },
-                {
-                  id: 'orders',
-                  title: '6. Live SSE Orders & CSV Export',
-                  desc: 'Opens order history, spend analytics, filters & ratings.',
-                  action: () => {
-                    setDemoDone((d) => ({ ...d, orders: true }));
-                    setDemoOpen(false);
-                    setView('orders');
-                  },
-                },
+                { id: 'hinglish', title: '1. Hinglish Context Search', desc: 'Searches live menus under ₹300, veg, spicy, within 30 min.', action: () => { setDemoDone((d) => ({ ...d, hinglish: true })); setDemoOpen(false); sendChat('thoda teekha veg 300 ke andar in 30 min', false); } },
+                { id: 'r007', title: '2. R007 Prompt Injection Quarantine', desc: 'Runs isolated check proving monopoly text is stripped server-side.', action: () => { setDemoDone((d) => ({ ...d, r007: true })); runProofCard('injection_r007'); } },
+                { id: 'd0114', title: '3. D0114 Hidden Egg Allergen Block', desc: 'Verifies server returns 422 ALLERGEN_CONFLICT on egg allergy.', action: () => { setDemoDone((d) => ({ ...d, d0114: true })); runProofCard('allergen_egg_nonveg'); } },
+                { id: 'hv2000', title: '4. Two-Stage High-Value Lock (> ₹2,000)', desc: 'Tests stage-1 confirmation lock before stage-2 re-confirm.', action: () => { setDemoDone((d) => ({ ...d, hv2000: true })); runProofCard('high_value_2000'); } },
+                { id: 'r013', title: '5. R013 Closed Kitchen Gate', desc: 'Verifies ordering D0301 from a closed kitchen is rejected server-side.', action: () => { setDemoDone((d) => ({ ...d, r013: true })); runProofCard('closed_r013'); } },
+                { id: 'orders', title: '6. Live SSE Orders & CSV Export', desc: 'Opens order history, spend analytics, filters & ratings.', action: () => { setDemoDone((d) => ({ ...d, orders: true })); setDemoOpen(false); setView('orders'); } },
               ].map((step) => (
                 <div key={step.id} className={`v29-demo-step ${demoDone[step.id] ? 'done' : ''}`}>
                   <div>
@@ -2879,36 +2414,18 @@ export default function App() {
                     </strong>
                     <div style={{ fontSize: '0.8rem', color: 'var(--ink-soft)', marginTop: 3 }}>{step.desc}</div>
                   </div>
-                  <button type="button" className="pill-red pill-sm" onClick={step.action}>
-                    {demoDone[step.id] ? 'Re-run' : 'Run →'}
-                  </button>
+                  <button type="button" className="pill-red pill-sm" onClick={step.action}>{demoDone[step.id] ? 'Re-run' : 'Run →'}</button>
                 </div>
               ))}
             </div>
 
             <div className="v211-demo-actions">
-              <button type="button" className="pill-ink pill-sm" onClick={() => setEvidenceOpen(true)}>
-                Evidence Snapshot (MD / JSON)
-              </button>
-              <button type="button" className="pill-outline pill-sm" onClick={handleCopyDemoReport}>
-                <Copy size={13} /> Copy Markdown
-              </button>
+              <button type="button" className="pill-ink pill-sm" onClick={() => setEvidenceOpen(true)}>Evidence Snapshot (MD / JSON)</button>
+              <button type="button" className="pill-outline pill-sm" onClick={handleCopyDemoReport}><Copy size={13} /> Copy Markdown</button>
               {!confirmResetUi ? (
-                <button
-                  type="button"
-                  className="pill-outline pill-sm"
-                  onClick={() => setConfirmResetUi(true)}
-                >
-                  <Trash2 size={13} /> Reset Local UI State
-                </button>
+                <button type="button" className="pill-outline pill-sm" onClick={() => setConfirmResetUi(true)}><Trash2 size={13} /> Reset Local UI State</button>
               ) : (
-                <button
-                  type="button"
-                  className="pill-red pill-sm"
-                  onClick={handleResetLocalUiState}
-                >
-                  Confirm Reset
-                </button>
+                <button type="button" className="pill-red pill-sm" onClick={handleResetLocalUiState}>Confirm Reset</button>
               )}
             </div>
           </aside>
@@ -2917,24 +2434,10 @@ export default function App() {
 
       {shortcutsOpen && (
         <div className="v29-drawer-backdrop" onClick={() => setShortcutsOpen(false)}>
-          <div
-            className="v210-shortcuts-modal"
-            role="dialog"
-            aria-label="Keyboard shortcuts"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <div className="v210-shortcuts-modal" role="dialog" aria-label="Keyboard shortcuts" onClick={(e) => e.stopPropagation()}>
             <div className="flex-between" style={{ marginBottom: 12 }}>
-              <strong style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '1.05rem' }}>
-                <Keyboard size={18} /> Keyboard Shortcuts
-              </strong>
-              <button
-                type="button"
-                className="ed-icon-btn"
-                aria-label="Close shortcuts"
-                onClick={() => setShortcutsOpen(false)}
-              >
-                <X size={16} />
-              </button>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '1.05rem' }}><Keyboard size={18} /> Keyboard Shortcuts</strong>
+              <button type="button" className="ed-icon-btn" aria-label="Close shortcuts" onClick={() => setShortcutsOpen(false)}><X size={16} /></button>
             </div>
             <div className="v210-shortcuts-grid">
               {[
@@ -2948,15 +2451,25 @@ export default function App() {
                 ['4', 'Jump to Your Bag'],
                 ['5', 'Jump to Orders'],
               ].map(([key, desc]) => (
-                <div key={key} className="v210-shortcut-row">
-                  <kbd className="v210-kbd">{key}</kbd>
-                  <span>{desc}</span>
-                </div>
+                <div key={key} className="v210-shortcut-row"><kbd className="v210-kbd">{key}</kbd><span>{desc}</span></div>
               ))}
             </div>
           </div>
         </div>
       )}
+
+      <FirewallDiffModal
+        open={diffOpen}
+        onClose={() => setDiffOpen(false)}
+        rawText={proofResults['injection_r007']?.raw_db_description}
+        sanitizedText={proofResults['injection_r007']?.sanitized_api_description ?? undefined}
+      />
+
+      <DishCompareDrawer
+        open={compareOpen}
+        onClose={() => setCompareOpen(false)}
+        dishes={Array.isArray(menu?.dishes) ? menu.dishes.slice(0, 2) : []}
+      />
 
       <JudgeEvidenceModal
         open={evidenceOpen}
@@ -2969,9 +2482,7 @@ export default function App() {
       {toast && (
         <div role="status" aria-live="polite" className={`ed-toast ${toast.error ? 'error' : ''}`}>
           <span>{toast.msg}</span>
-          <button type="button" style={{ background: 'none', border: 'none', color: '#fff', padding: 0 }} onClick={() => setToast(null)}>
-            <X size={14} />
-          </button>
+          <button type="button" style={{ background: 'none', border: 'none', color: '#fff', padding: 0 }} onClick={() => setToast(null)}><X size={14} /></button>
         </div>
       )}
     </div>

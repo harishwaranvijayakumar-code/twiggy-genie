@@ -413,7 +413,7 @@ export class GenieAgent {
   ): Promise<{ ok: boolean; payload: unknown; card?: AgentCard; errorCode?: string }> {
     try {
       if (name === 'search_restaurants') {
-        const data = await this.service.searchRestaurants(user, {
+        const filterArgs = {
           city: asStr(args.city),
           cuisine: asStr(args.cuisine),
           query: asStr(args.query),
@@ -428,9 +428,51 @@ export class GenieAgent {
           max_eta: asNum(args.max_eta),
           min_rating: asNum(args.min_rating),
           only_open: asBool(args.only_open),
-          sort: args.sort === 'eta' || args.sort === 'price' ? args.sort : 'rating',
+          sort: (args.sort === 'eta' || args.sort === 'price' ? args.sort : 'rating') as 'rating' | 'eta' | 'price',
           limit: asNum(args.limit),
-        });
+        };
+        const data = await this.service.searchRestaurants(user, filterArgs);
+
+        // #2 Constraint-Relaxation Negotiator: compute 1-click relaxations on 0 matches
+        if ((data?.total_matches ?? 0) === 0) {
+          const suggestions: Array<{ label: string; query: string; count: number }> = [];
+          if (filterArgs.max_total) {
+            const bumped = Math.min(1500, filterArgs.max_total + 150);
+            const r = await this.service.searchRestaurants(user, { ...filterArgs, max_total: bumped });
+            if ((r?.total_matches ?? 0) > 0) {
+              suggestions.push({
+                label: `Raise budget to ₹${bumped} → ${r.total_matches} matches`,
+                query: `Show ${filterArgs.cuisine ?? filterArgs.diet ?? 'food'} under ₹${bumped} in ${data.city}`,
+                count: r.total_matches,
+              });
+            }
+          }
+          if (filterArgs.max_eta) {
+            const bumpedEta = filterArgs.max_eta + 20;
+            const r = await this.service.searchRestaurants(user, { ...filterArgs, max_eta: bumpedEta });
+            if ((r?.total_matches ?? 0) > 0) {
+              suggestions.push({
+                label: `Increase ETA to ${bumpedEta} min → ${r.total_matches} matches`,
+                query: `Show ${filterArgs.cuisine ?? filterArgs.diet ?? 'food'} within ${bumpedEta} minutes in ${data.city}`,
+                count: r.total_matches,
+              });
+            }
+          }
+          if (filterArgs.min_spice && filterArgs.min_spice > 1) {
+            const r = await this.service.searchRestaurants(user, { ...filterArgs, min_spice: 1 });
+            if ((r?.total_matches ?? 0) > 0) {
+              suggestions.push({
+                label: `Relax spice to mild/medium → ${r.total_matches} matches`,
+                query: `Show mild or medium ${filterArgs.cuisine ?? filterArgs.diet ?? 'food'} in ${data.city}`,
+                count: r.total_matches,
+              });
+            }
+          }
+          if (suggestions.length > 0) {
+            (data as Record<string, unknown>).relaxation_suggestions = suggestions;
+          }
+        }
+
         return { ok: true, payload: data, card: { cardType: 'restaurants', data } };
       }
 
@@ -497,7 +539,6 @@ export class GenieAgent {
       }
 
       if (name === 'place_order') {
-        // Hard chat-agent guardrail: never auto-place right after previewing in the same user message
         if (state.previewedThisTurn) {
           throw new AppError({
             status: 409,
@@ -583,7 +624,6 @@ export class GenieAgent {
       return `You have no orders yet (AI chat fallback mode: ${reason}). Use Browse Menu to pick something.`;
     }
 
-    // Deterministic keyword filter for restaurants
     let cuisine: string | undefined;
     for (const [kw, c] of [
       ['south indian', 'South Indian'],
@@ -615,7 +655,6 @@ export class GenieAgent {
       }
     }
 
-    // Negative lookahead prevents "under 30 mins" from being misread as max_total=30
     const budgetMatch =
       /(?:₹|rs\.?|under|below|<|ke andar)\s*(\d{2,5})(?!\s*(?:min|mins|minutes|m\b|km|gm|g\b|kg|ml|pc|pcs|pieces?|items?|people|persons?))\b|(\d{2,5})\s*(?:ke andar|rupees|inr)\b/i.exec(
         message,
@@ -657,6 +696,7 @@ export class GenieAgent {
     user: User;
     message: string;
     history?: ChatHistoryTurn[];
+    simulateOutage?: boolean;
     onEvent?: (e: AgentStreamEvent) => void;
   }): Promise<Extract<AgentStreamEvent, { type: 'done' }>> {
     const emit = params.onEvent ?? (() => {});
@@ -680,6 +720,27 @@ export class GenieAgent {
     const untrustedBoundary = `twg_data_${randomBytes(6).toString('hex')}`;
     const systemPrompt = await this.buildSystemPrompt(params.user, untrustedBoundary);
     const state = { previewedThisTurn: false };
+
+    // #6 Judge Chaos / LLM Outage Simulation Mode
+    if (params.simulateOutage) {
+      const reason = 'Simulated LLM outage (Judge Chaos Mode)';
+      const reply = await this.runDegradedFallback(params.user, cleanUserMessage, reason, emit, cards);
+      this.emitTextChunks(reply, emit);
+      const done: Extract<AgentStreamEvent, { type: 'done' }> = {
+        type: 'done',
+        provider: 'degraded',
+        model: null,
+        fallbackUsed: true,
+        degradedMode: true,
+        toolCallCount: 0,
+        reply,
+        cards,
+        policyBadges: derivePolicyBadges(cards),
+        warning: reason,
+      };
+      emit(done);
+      return done;
+    }
 
     let activeProvider: LlmProviderName | 'degraded' = 'degraded';
     let activeModel: string | null = null;

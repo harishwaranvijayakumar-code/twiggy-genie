@@ -2370,3 +2370,69 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
   background: #fff;
   color: var(--ink);
 }
+
+/* ==================== V2.11 WHOLESOME & JUDGE EVIDENCE POLISH ==================== */
+.v211-split-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border: 1.5px solid var(--ink);
+  background: #fff3cd;
+  color: #231914;
+  font-size: 0.84rem;
+}
+
+.v211-degraded-banner,
+.v211-idempotency-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper, #fcf0e8);
+  font-size: 0.83rem;
+}
+
+.v211-demo-actions {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.v211-evidence-modal {
+  margin: auto;
+  width: min(640px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper, #fcf0e8);
+  border: 2px solid var(--ink);
+  padding: 20px;
+}
+
+.v211-evidence-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.v211-evidence-pre {
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  background: #191310;
+  color: #f9ece3;
+  border: 1.5px solid var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}

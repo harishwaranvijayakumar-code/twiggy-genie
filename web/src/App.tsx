@@ -1,6 +1,7 @@
 import { Moon, Sun } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
@@ -29,6 +30,7 @@ import {
   Star,
   Store,
   Tag,
+  Trash2,
   User,
   Users,
   X,
@@ -59,6 +61,7 @@ import {
 } from './components/Cards';
 import { MarkdownText } from './components/MarkdownText';
 import { AccountDrawer, AdversarialDrawer } from './components/Drawers';
+import { JudgeEvidenceModal } from './components/JudgeEvidenceModal';
 
 type View = 'home' | 'chat' | 'menu' | 'cart' | 'orders';
 
@@ -226,6 +229,10 @@ export default function App() {
   // V2.10 Keyboard Shortcut Cheatsheet
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
+  // V2.11 Judge Evidence Modal & Guarded Local UI Reset
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [confirmResetUi, setConfirmResetUi] = useState(false);
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -256,27 +263,6 @@ export default function App() {
       try { localStorage.setItem('twg_order_ratings', JSON.stringify(next)); } catch {}
       return next;
     });
-  };
-
-  const handleCopyDemoReport = async () => {
-    const rated = Object.values(orderRatings).filter((r) => r.stars > 0);
-    const avgRating = rated.length
-      ? (rated.reduce((acc, r) => acc + r.stars, 0) / rated.length).toFixed(1)
-      : 'N/A';
-    const checkLines = PROOF_CARDS.map((pc) => {
-      const res = proofResults[pc.id];
-      return `- **${pc.code} (${pc.label})**: ${res ? `${res.outcome} (${res.duration_ms}ms)` : 'Not run yet'}`;
-    });
-    const report = [
-      '### Twiggy Genie — Live Session Snapshot',
-      `- **City / Diet:** ${profile?.city ?? 'Bengaluru'} · ${profile?.diet ?? 'Guest'}`,
-      `- **Active Allergens:** ${profile?.allergens?.length ? profile.allergens.join(', ') : 'None'}`,
-      `- **Orders:** ${totalOrdersCount} · **Total Spent:** ₹${totalSpent} · **Avg Rating:** ${avgRating}`,
-      '- **Guardrail Checks:**',
-      ...checkLines,
-    ].join('\n');
-    await navigator.clipboard?.writeText(report).catch(() => {});
-    showToast('Copied Markdown demo report to clipboard!');
   };
 
   const toggleFav = (dishId: string) => {
@@ -959,7 +945,7 @@ export default function App() {
   const freeDelLeft = Math.max(0, freeDelTarget - cartSubtotal);
   const freeDelPct = Math.min(100, Math.round((cartSubtotal / freeDelTarget) * 100));
 
-  // V2.5 Team Lunch Budget derived values
+  // V2.5 Team Lunch Budget Cap derived values
   const parsedCap = Number(teamCap) > 0 ? Number(teamCap) : 0;
   const totalBudget = parsedCap * teamSize;
   const budgetPct = totalBudget > 0 ? Math.min(100, Math.round((cartSubtotal / totalBudget) * 100)) : 0;
@@ -1004,6 +990,100 @@ export default function App() {
     );
     return idMatch || itemMatch;
   });
+
+  // V2.11 Session Evidence Snapshot (Markdown & JSON)
+  const buildSessionSnapshot = () => {
+    const rated = Object.values(orderRatings).filter((r) => r.stars > 0);
+    const avgRating = rated.length
+      ? (rated.reduce((acc, r) => acc + r.stars, 0) / rated.length).toFixed(1)
+      : 'N/A';
+
+    const checks = PROOF_CARDS.map((pc) => {
+      const res = proofResults[pc.id];
+      return {
+        id: pc.id,
+        code: pc.code,
+        label: pc.label,
+        outcome: res?.outcome ?? 'NOT_RUN',
+        duration_ms: res?.duration_ms ?? null,
+      };
+    });
+
+    const markdown = [
+      '### Twiggy Genie — Judge Evidence Snapshot',
+      `- **Generated:** ${new Date().toISOString()}`,
+      `- **City / Diet:** ${profile?.city ?? 'Bengaluru'} · ${profile?.diet ?? 'Guest'}`,
+      `- **Active Allergens:** ${profile?.allergens?.length ? profile.allergens.join(', ') : 'None'}`,
+      `- **LLM Chain:** ${activeChain.length ? activeChain.join(' -> ') : 'Direct DB / Degraded Fallback'}`,
+      `- **Orders:** ${totalOrdersCount} · **Total Spent:** ₹${totalSpent} · **Avg Order:** ₹${avgOrderValue} · **Avg Rating:** ${avgRating}`,
+      `- **Saved Favourites:** ${favDishes.length} · **Delivery Slot:** ${deliveryLabel} (${deliverySlot})`,
+      '- **Guardrail Checks:**',
+      ...checks.map(
+        (c) =>
+          `  - **${c.code} (${c.label})**: ${c.outcome}${c.duration_ms !== null ? ` (${c.duration_ms}ms)` : ''}`,
+      ),
+    ].join('\n');
+
+    const json = JSON.stringify(
+      {
+        generated_at: new Date().toISOString(),
+        city: profile?.city ?? 'Bengaluru',
+        diet: profile?.diet ?? 'Guest',
+        allergens: profile?.allergens ?? [],
+        llm_chain: activeChain,
+        orders: {
+          count: totalOrdersCount,
+          total_spent_inr: totalSpent,
+          avg_order_inr: avgOrderValue,
+          avg_rating: avgRating,
+        },
+        preferences: {
+          delivery_label: deliveryLabel,
+          delivery_slot: deliverySlot,
+          coupon: appliedCoupon || null,
+          tip_inr: effectiveTip,
+          favourites_count: favDishes.length,
+        },
+        guardrail_checks: checks,
+      },
+      null,
+      2,
+    );
+
+    return { markdown, json };
+  };
+
+  const handleCopyDemoReport = async () => {
+    const { markdown } = buildSessionSnapshot();
+    await navigator.clipboard?.writeText(markdown).catch(() => {});
+    showToast('Copied Markdown demo report to clipboard!');
+  };
+
+  const handleResetLocalUiState = () => {
+    const keys = [
+      'twg_recent_prompts',
+      'twg_favs',
+      'twg_order_ratings',
+      'twg_coupon',
+      'twg_tip',
+      'twg_order_note',
+      'twg_team_cap',
+      'twg_team_size',
+    ];
+    for (const k of keys) localStorage.removeItem(k);
+    setRecentPrompts([]);
+    setFavDishes([]);
+    setOrderRatings({});
+    setAppliedCoupon('');
+    setCouponInput('');
+    setDeliveryTip(0);
+    setOrderNote('');
+    setTeamCap('');
+    setTeamSize(1);
+    setDemoDone({});
+    setConfirmResetUi(false);
+    showToast('Cleared cached UI preferences (auth token & server orders untouched)');
+  };
 
   const handleCopySplitSummary = async () => {
     const items = Array.isArray(cart?.items) ? cart.items : [];
@@ -1077,6 +1157,7 @@ export default function App() {
         setAdvOpen(false);
         setDemoOpen(false);
         setShortcutsOpen(false);
+        setEvidenceOpen(false);
         return;
       }
       if (e.key === '?' && !typing) {
@@ -1293,7 +1374,11 @@ export default function App() {
                 ))}
               </div>
             )}
-            {(m.text || m.streaming) && <div className="chat-bubble">{m.text || 'Thinking…'}</div>}
+            {(m.text || m.streaming) && (
+              <div className="chat-bubble">
+                {m.text ? <MarkdownText text={m.text} /> : 'Thinking…'}
+              </div>
+            )}
             {!compact && m.cards && m.cards.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
                 {m.cards.map((c, idx) => {
@@ -1346,6 +1431,8 @@ export default function App() {
       })}
     </>
   );
+
+  const evidenceSnap = evidenceOpen ? buildSessionSnapshot() : { markdown: '', json: '' };
 
   return (
     <div className="app-root">
@@ -1953,6 +2040,15 @@ export default function App() {
             </span>
           </div>
 
+          {activeChain.length === 0 && (
+            <div className="v211-degraded-banner" role="status">
+              <ShieldAlert size={15} />
+              <span>
+                <strong>Direct DB / Degraded Mode:</strong> Live LLM providers are unavailable or rate-limited. Browse Menu, Cart preview, and Guardrail checks still run against Postgres.
+              </span>
+            </div>
+          )}
+
           <div className="quick-links" style={{ marginBottom: 14 }}>
             <button type="button" className="quick-chip" onClick={() => sendChat('thoda teekha veg 300 ke andar in 30 min')}>
               thoda teekha veg ₹300 ke andar
@@ -2349,6 +2445,28 @@ export default function App() {
             )}
           </div>
 
+          {/* V2.11 Multi-Restaurant Cart Split Warning */}
+          {cartCount > 0 && (() => {
+            const items: any[] = Array.isArray(cart?.items) ? cart.items : [];
+            const restaurantIds = Array.from(
+              new Set(
+                items
+                  .map((it) => String(it?.restaurant_id ?? it?.dish?.restaurant_id ?? '').trim())
+                  .filter(Boolean),
+              ),
+            );
+            if (restaurantIds.length <= 1) return null;
+            return (
+              <div className="v211-split-warning" role="status">
+                <AlertTriangle size={15} />
+                <span>
+                  <strong>Multi-kitchen bag ({restaurantIds.length} kitchens):</strong>{' '}
+                  {restaurantIds.join(', ')}. Preview verifies per-kitchen eligibility, ETA, and fees server-side.
+                </span>
+              </div>
+            );
+          })()}
+
           {/* V2.10 Dietary & Spice Summary Pill */}
           {cartCount > 0 && (() => {
             const items: any[] = Array.isArray(cart?.items) ? cart.items : [];
@@ -2401,6 +2519,13 @@ export default function App() {
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Order History &amp; Live Tracking</h2>
             <span className="tag-mono">{orders.length} ORDER(S)</span>
+          </div>
+
+          <div className="v211-idempotency-note">
+            <ShieldCheck size={14} />
+            <span>
+              Orders use deterministic idempotency keys &amp; SSE streaming so accidental retries never double-charge.
+            </span>
           </div>
 
           {/* V2.7 Live Spend & Guardrail Analytics Strip */}
@@ -2712,10 +2837,31 @@ export default function App() {
                 </div>
               ))}
             </div>
-            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="button" className="pill-ink pill-sm" onClick={handleCopyDemoReport}>
-                <Copy size={13} /> Copy Demo Report (Markdown)
+
+            <div className="v211-demo-actions">
+              <button type="button" className="pill-ink pill-sm" onClick={() => setEvidenceOpen(true)}>
+                Evidence Snapshot (MD / JSON)
               </button>
+              <button type="button" className="pill-outline pill-sm" onClick={handleCopyDemoReport}>
+                <Copy size={13} /> Copy Markdown
+              </button>
+              {!confirmResetUi ? (
+                <button
+                  type="button"
+                  className="pill-outline pill-sm"
+                  onClick={() => setConfirmResetUi(true)}
+                >
+                  <Trash2 size={13} /> Reset Local UI State
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="pill-red pill-sm"
+                  onClick={handleResetLocalUiState}
+                >
+                  Confirm Reset
+                </button>
+              )}
             </div>
           </aside>
         </div>
@@ -2763,6 +2909,14 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <JudgeEvidenceModal
+        open={evidenceOpen}
+        onClose={() => setEvidenceOpen(false)}
+        markdownReport={evidenceSnap.markdown}
+        jsonReport={evidenceSnap.json}
+        onCopied={(msg) => showToast(msg)}
+      />
 
       {toast && (
         <div role="status" aria-live="polite" className={`ed-toast ${toast.error ? 'error' : ''}`}>

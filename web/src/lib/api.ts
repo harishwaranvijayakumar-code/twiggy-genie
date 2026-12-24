@@ -62,6 +62,13 @@ export interface AdversarialResult {
 
 export type CardType = 'restaurants' | 'menu' | 'cart' | 'preview' | 'order' | 'policy_block';
 
+export interface PolicyBadge {
+  code: string;
+  label: string;
+  tone: 'danger' | 'warning' | 'info' | 'success';
+  detail?: string;
+}
+
 export interface ToolTrace {
   id: string;
   name: string;
@@ -88,6 +95,7 @@ export interface ChatMessage {
   degradedMode?: boolean;
   traces?: ToolTrace[];
   cards?: ChatCard[];
+  policyBadges?: PolicyBadge[];
   streaming?: boolean;
   statusText?: string;
   errorKind?: 'rate_limit' | 'network';

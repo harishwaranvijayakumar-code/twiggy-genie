@@ -468,7 +468,7 @@ export default function App() {
     setMessages((prev) => [
       ...prev,
       userMsg,
-      { id: assistantId, role: 'assistant', text: '', traces: [], cards: [], streaming: true, statusText: 'Understanding your request...' },
+      { id: assistantId, role: 'assistant', text: '', traces: [], cards: [], policyBadges: [], streaming: true, statusText: 'Understanding your request...' },
     ]);
     setChatBusy(true);
 
@@ -505,6 +505,7 @@ export default function App() {
                 model: data.model,
                 fallbackUsed: data.fallbackUsed,
                 degradedMode: data.degradedMode,
+                policyBadges: Array.isArray(data.policyBadges) ? data.policyBadges : [],
                 text: m.text || data.reply || '',
                 streaming: false,
                 statusText: undefined,
@@ -720,6 +721,34 @@ export default function App() {
                     {m.traces.length} step{m.traces.length === 1 ? '' : 's'} {exp ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
                   </button>
                 )}
+              </div>
+            )}
+            {m.role === 'assistant' && m.policyBadges && m.policyBadges.length > 0 && (
+              <div className="policy-badge-row" aria-label="Guardrail and policy badges">
+                {m.policyBadges.map((b) => {
+                  const toneCls =
+                    b.tone === 'danger'
+                      ? 'red'
+                      : b.tone === 'warning'
+                        ? 'amber'
+                        : b.tone === 'success'
+                          ? 'green'
+                          : 'info';
+                  return (
+                    <span
+                      key={`${b.code}:${b.label}`}
+                      className={`tag-mono policy-badge ${toneCls}`}
+                      title={b.detail || b.code}
+                    >
+                      {b.tone === 'danger' || b.tone === 'warning' ? (
+                        <ShieldAlert size={11} />
+                      ) : (
+                        <ShieldCheck size={11} />
+                      )}
+                      {b.label}
+                    </span>
+                  );
+                })}
               </div>
             )}
             {m.role === 'assistant' && m.streaming && (

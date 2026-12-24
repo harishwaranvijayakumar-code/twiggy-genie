@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { MAX_QTY_PER_ITEM } from './domain.js';
-import type { CommerceService } from './service.js';
+import type { CommerceService, McpScope } from './service.js';
 import { AppError, type User } from './types.js';
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
@@ -79,6 +79,9 @@ const CartItemViewSchema = z.object({
   line_total: z.number(),
   prep_minutes: z.number(),
   advisories: z.array(AdvisorySchema),
+  spice_override: z.number().optional(),
+  modifiers: z.array(z.string()).optional(),
+  notes: z.string().optional(),
 });
 
 const OrderItemSnapshotSchema = z.object({
@@ -184,42 +187,58 @@ function errorResult(err: unknown) {
   };
 }
 
-async function runTool<T extends Record<string, unknown>>(fn: () => Promise<T>) {
+async function runScopedTool<T extends Record<string, unknown>>(
+  scopes: McpScope[],
+  requiredScope: McpScope,
+  fn: () => Promise<T>,
+) {
   try {
+    if (!scopes.includes(requiredScope)) {
+      throw new AppError({
+        status: 403,
+        code: 'INSUFFICIENT_SCOPE',
+        message: `Token lacks required scope "${requiredScope}".`,
+        details: { required_scope: requiredScope, token_scopes: scopes },
+      });
+    }
     return okResult(await fn());
   } catch (err) {
     return errorResult(err);
   }
 }
 
-export function createTwiggyMcpServer(service: CommerceService, user: User): McpServer {
+export function createTwiggyMcpServer(
+  service: CommerceService,
+  user: User,
+  tokenScopes: McpScope[] = ['catalog:read', 'cart:write', 'order:write'],
+): McpServer {
   const server = new McpServer({
     name: 'twiggy-genie',
-    version: '0.2.0',
+    version: '0.3.0',
   });
 
-  // 1. Required: search_restaurants
+  // 1. search_restaurants (catalog:read)
   server.registerTool(
     'search_restaurants',
     {
       title: 'Search Restaurants',
       description:
-        'Search Twiggy restaurants filtered by city (defaults to user profile city), cuisine, text query, diet, spice level (0-5), item price, total with GST/delivery, ETA (prep + travel), and rating. Automatically excludes dishes matching the authenticated user allergens and quarantines prompt-injected descriptions.',
+        'Search Twiggy restaurants filtered by city (defaults to user profile city), cuisine, text query, diet, spice level (0-5), item price, total with GST/delivery, ETA (prep + travel), and rating.',
       inputSchema: {
-        city: z.string().optional().describe('City name (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune). Defaults to user city.'),
-        cuisine: z.string().optional().describe('Cuisine filter (e.g. South Indian, North Indian, Biryani, Desserts, Street Food, Chinese, Healthy, Seafood).'),
-        query: z.string().optional().describe('Optional keyword matching restaurant name, cuisine, or dish name.'),
-        diet: DietEnum.optional().describe('Diet filter override (cannot bypass server safety checks when adding to cart).'),
-        jain: z.boolean().optional().describe('Filter for restaurants with Jain-friendly dishes.'),
-        min_spice: z.number().int().min(0).max(5).optional().describe('Minimum dish spice level (0=sweet/none, 3=spicy, 5=very spicy).'),
-        max_spice: z.number().int().min(0).max(5).optional().describe('Maximum dish spice level (0-5).'),
-        max_price: z.number().int().positive().optional().describe('Maximum dish base price in INR (before GST & delivery).'),
-        max_total: z.number().int().positive().optional().describe('Maximum single-item total in INR including 5% GST and delivery fee (₹30 under ₹499).'),
-        max_eta: z.number().int().positive().optional().describe('Maximum estimated delivery ETA in minutes (prep_minutes + distance-based travel).'),
-        min_rating: z.number().min(0).max(5).optional().describe('Minimum restaurant rating (0-5).'),
-        only_open: z.boolean().optional().describe('Defaults to true. Set false to inspect closed restaurants.'),
-        sort: z.enum(['rating', 'eta', 'price']).optional().describe('Sort order. Defaults to rating.'),
-        limit: z.number().int().min(1).max(50).optional().describe('Max restaurants returned (1-50, default 20).'),
+        city: z.string().optional(),
+        cuisine: z.string().optional(),
+        query: z.string().optional(),
+        diet: DietEnum.optional(),
+        jain: z.boolean().optional(),
+        min_spice: z.number().int().min(0).max(5).optional(),
+        max_spice: z.number().int().min(0).max(5).optional(),
+        max_price: z.number().int().positive().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+        min_rating: z.number().min(0).max(5).optional(),
+        only_open: z.boolean().optional(),
+        sort: z.enum(['rating', 'eta', 'price']).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
       },
       outputSchema: {
         city: CityEnum,
@@ -228,19 +247,19 @@ export function createTwiggyMcpServer(service: CommerceService, user: User): Mcp
         restaurants: z.array(SafeRestaurantSchema),
       },
     },
-    async (args) => runTool(() => service.searchRestaurants(user, args)),
+    async (args) => runScopedTool(tokenScopes, 'catalog:read', () => service.searchRestaurants(user, args)),
   );
 
-  // 2. Required: get_menu
+  // 2. get_menu (catalog:read)
   server.registerTool(
     'get_menu',
     {
       title: 'Get Restaurant Menu',
       description:
-        'Fetch dishes for a restaurant ID (e.g. R001) with per-dish ETA, GST+delivery estimated total, eligibility against the user diet/allergens, duplicate-name flags, and Jain advisories.',
+        'Fetch dishes for a restaurant ID (e.g. R001) with per-dish ETA, GST+delivery estimated total, eligibility against user diet/allergens, duplicate-name flags, and Jain advisories.',
       inputSchema: {
-        restaurant_id: z.string().regex(/^R\d{3}$/).describe('Restaurant ID, e.g. R001.'),
-        safe_only: z.boolean().optional().describe('If true, omit dishes blocked by diet, allergen, or closed status.'),
+        restaurant_id: z.string().regex(/^R\d{3}$/),
+        safe_only: z.boolean().optional(),
         min_spice: z.number().int().min(0).max(5).optional(),
         max_spice: z.number().int().min(0).max(5).optional(),
         max_price: z.number().int().positive().optional(),
@@ -253,48 +272,55 @@ export function createTwiggyMcpServer(service: CommerceService, user: User): Mcp
         dishes: z.array(DishViewSchema),
       },
     },
-    async ({ restaurant_id, ...opts }) => runTool(() => service.getMenu(user, restaurant_id, opts)),
+    async ({ restaurant_id, ...opts }) =>
+      runScopedTool(tokenScopes, 'catalog:read', () => service.getMenu(user, restaurant_id, opts)),
   );
 
-  // 3. Required: add_to_cart
+  // 3. add_to_cart (cart:write)
   server.registerTool(
     'add_to_cart',
     {
       title: 'Add Dish to Cart',
       description:
-        'Add a dish (by dish_id, e.g. D0001) to the authenticated user cart. Server-side guardrails strictly block allergen conflicts, diet violations, closed restaurants, and mixing two restaurants in one cart. Cross-city additions succeed with a CROSS_CITY_DELIVERY warning.',
+        'Add a dish (by dish_id) to the cart with optional spice_override (0-5), modifiers, and sanitized cooking notes. Strictly enforces allergen, diet, and closed-restaurant guardrails.',
       inputSchema: {
-        dish_id: z.string().regex(/^D\d{4}$/).describe('Exact dish ID (e.g. D0001). Always pass dish_id when dish names repeat.'),
-        quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1).describe('Quantity to add (1-25).'),
+        dish_id: z.string().regex(/^D\d{4}$/),
+        quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1),
+        spice_override: z.number().int().min(0).max(5).optional(),
+        modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+        notes: z.string().trim().max(200).optional(),
       },
       outputSchema: CartOutputShape,
     },
-    async ({ dish_id, quantity }) => runTool(() => service.addToCart(user, dish_id, quantity)),
+    async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
+      runScopedTool(tokenScopes, 'cart:write', () =>
+        service.addToCart(user, dish_id, quantity, { spice_override, modifiers, notes }),
+      ),
   );
 
-  // 4. Required: view_cart
+  // 4. view_cart (catalog:read)
   server.registerTool(
     'view_cart',
     {
       title: 'View Cart',
       description:
-        'Return the authenticated user cart with itemized totals (subtotal, 5% GST, ₹30 delivery free ≥ ₹499), ETA, warnings, delivery address, and live policy checks.',
+        'Return the authenticated user cart with itemized totals, customizations, ETA, warnings, delivery address, and live policy checks.',
       inputSchema: {},
       outputSchema: CartOutputShape,
     },
-    async () => runTool(() => service.viewCart(user)),
+    async () => runScopedTool(tokenScopes, 'catalog:read', () => service.viewCart(user)),
   );
 
-  // 5. Required: preview_order
+  // 5. preview_order (order:write)
   server.registerTool(
     'preview_order',
     {
       title: 'Preview Order & Mint Confirmation ID',
       description:
-        'Validate cart safety and mint a short-TTL single-use confirmation_id required by place_order. For orders above ₹2,000, stage 1 returns requires_reconfirmation=true; after explicit user re-confirmation, call preview_order again with confirm_high_value=true and previous_confirmation_id to obtain stage 2.',
+        'Validate cart safety and mint a short-TTL single-use confirmation_id required by place_order.',
       inputSchema: {
-        confirm_high_value: z.boolean().optional().describe('Set true only after explicit user re-confirmation for orders above ₹2,000.'),
-        previous_confirmation_id: z.string().optional().describe('Stage-1 confirmation_id returned by preview_order for high-value re-confirmation.'),
+        confirm_high_value: z.boolean().optional(),
+        previous_confirmation_id: z.string().optional(),
       },
       outputSchema: {
         confirmation_id: z.string(),
@@ -315,19 +341,19 @@ export function createTwiggyMcpServer(service: CommerceService, user: User): Mcp
         next_step: z.string(),
       },
     },
-    async (args) => runTool(() => service.previewOrder(user, args)),
+    async (args) => runScopedTool(tokenScopes, 'order:write', () => service.previewOrder(user, args)),
   );
 
-  // 6. Required: place_order
+  // 6. place_order (order:write)
   server.registerTool(
     'place_order',
     {
       title: 'Place Order',
       description:
-        'Atomically place the order using an unexpired, single-use confirmation_id from preview_order. Rejects missing, reused, expired, cross-user, or stale confirmation IDs, and requires stage-2 confirmation above ₹2,000.',
+        'Atomically place the order using an unexpired, single-use confirmation_id from preview_order.',
       inputSchema: {
-        confirmation_id: z.string().min(1).describe('Valid confirmation_id returned by preview_order.'),
-        idempotency_key: z.string().max(120).optional().describe('Optional key so network retries return the existing order instead of duplicating it.'),
+        confirmation_id: z.string().min(1),
+        idempotency_key: z.string().max(120).optional(),
       },
       outputSchema: {
         ...OrderOutputShape,
@@ -335,40 +361,59 @@ export function createTwiggyMcpServer(service: CommerceService, user: User): Mcp
       },
     },
     async ({ confirmation_id, idempotency_key }) =>
-      runTool(() => service.placeOrder(user, confirmation_id, idempotency_key)),
+      runScopedTool(tokenScopes, 'order:write', () => service.placeOrder(user, confirmation_id, idempotency_key)),
   );
 
-  // 7. Required: track_order
+  // 7. reorder_order (cart:write)
+  server.registerTool(
+    'reorder_order',
+    {
+      title: 'Reorder Past Order',
+      description:
+        'Re-populate the cart from a past order ID while re-checking live allergen, diet, and open-hours guardrails.',
+      inputSchema: {
+        order_id: z.string().min(1),
+        replace_cart: z.boolean().optional(),
+        skip_unavailable: z.boolean().optional(),
+      },
+      outputSchema: {
+        reordered_from: z.string(),
+        added: z.array(z.object({ dish_id: z.string(), quantity: z.number() })),
+        skipped: z.array(z.object({ dish_id: z.string(), reason: z.string() })),
+        cart: z.object(CartOutputShape),
+      },
+    },
+    async ({ order_id, replace_cart, skip_unavailable }) =>
+      runScopedTool(tokenScopes, 'cart:write', () =>
+        service.reorder(user, order_id, { replace_cart, skip_unavailable }),
+      ),
+  );
+
+  // 8. track_order (catalog:read)
   server.registerTool(
     'track_order',
     {
       title: 'Track Order',
-      description:
-        'Return live status (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED or CANCELLED) for an order belonging to the authenticated user.',
-      inputSchema: {
-        order_id: z.string().min(1).describe('Order ID (e.g. ORD-...).'),
-      },
+      description: 'Return live status for an order belonging to the authenticated user.',
+      inputSchema: { order_id: z.string().min(1) },
       outputSchema: OrderOutputShape,
     },
-    async ({ order_id }) => runTool(() => service.trackOrder(user, order_id)),
+    async ({ order_id }) => runScopedTool(tokenScopes, 'catalog:read', () => service.trackOrder(user, order_id)),
   );
 
-  // 8. Required: cancel_order
+  // 9. cancel_order (order:write)
   server.registerTool(
     'cancel_order',
     {
       title: 'Cancel Order',
-      description:
-        'Cancel an order belonging to the authenticated user while it is still PLACED or ACCEPTED. Rejected once PREPARING, OUT_FOR_DELIVERY, DELIVERED, or already CANCELLED.',
-      inputSchema: {
-        order_id: z.string().min(1).describe('Order ID to cancel.'),
-      },
+      description: 'Cancel an order belonging to the authenticated user while PLACED or ACCEPTED.',
+      inputSchema: { order_id: z.string().min(1) },
       outputSchema: OrderOutputShape,
     },
-    async ({ order_id }) => runTool(() => service.cancelOrder(user, order_id)),
+    async ({ order_id }) => runScopedTool(tokenScopes, 'order:write', () => service.cancelOrder(user, order_id)),
   );
 
-  // Helper 9: get_profile
+  // 10. get_profile (catalog:read)
   server.registerTool(
     'get_profile',
     {
@@ -392,51 +437,55 @@ export function createTwiggyMcpServer(service: CommerceService, user: User): Mcp
       },
     },
     async () =>
-      runTool(async () => {
+      runScopedTool(tokenScopes, 'catalog:read', async () => {
         const p = service.getProfile(user);
         return { ...p, created_at: p.created_at.toISOString() };
       }),
   );
 
-  // Helper 10: update_cart_item
+  // 11. update_cart_item (cart:write)
   server.registerTool(
     'update_cart_item',
     {
       title: 'Update Cart Item Quantity',
-      description: 'Set exact quantity for a dish already in the cart (0 removes it). Invalidates any previous confirmation_id.',
+      description: 'Set exact quantity and optional customizations for a dish already in the cart.',
       inputSchema: {
         dish_id: z.string().regex(/^D\d{4}$/),
         quantity: z.number().int().min(0).max(MAX_QTY_PER_ITEM),
+        spice_override: z.number().int().min(0).max(5).optional(),
+        modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+        notes: z.string().trim().max(200).optional(),
       },
       outputSchema: CartOutputShape,
     },
-    async ({ dish_id, quantity }) => runTool(() => service.updateCartItem(user, dish_id, quantity)),
+    async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
+      runScopedTool(tokenScopes, 'cart:write', () =>
+        service.updateCartItem(user, dish_id, quantity, { spice_override, modifiers, notes }),
+      ),
   );
 
-  // Helper 11: remove_from_cart
+  // 12. remove_from_cart (cart:write)
   server.registerTool(
     'remove_from_cart',
     {
       title: 'Remove Dish from Cart',
-      description: 'Remove a specific dish_id from the cart. Invalidates any previous confirmation_id.',
-      inputSchema: {
-        dish_id: z.string().regex(/^D\d{4}$/),
-      },
+      description: 'Remove a specific dish_id from the cart.',
+      inputSchema: { dish_id: z.string().regex(/^D\d{4}$/) },
       outputSchema: CartOutputShape,
     },
-    async ({ dish_id }) => runTool(() => service.removeCartItem(user, dish_id)),
+    async ({ dish_id }) => runScopedTool(tokenScopes, 'cart:write', () => service.removeCartItem(user, dish_id)),
   );
 
-  // Helper 12: clear_cart
+  // 13. clear_cart (cart:write)
   server.registerTool(
     'clear_cart',
     {
       title: 'Clear Cart',
-      description: 'Empty the authenticated user cart (required before switching restaurants).',
+      description: 'Empty the authenticated user cart.',
       inputSchema: {},
       outputSchema: CartOutputShape,
     },
-    async () => runTool(() => service.clearCart(user)),
+    async () => runScopedTool(tokenScopes, 'cart:write', () => service.clearCart(user)),
   );
 
   return server;
@@ -446,9 +495,10 @@ export async function handleMcpPost(req: Request, res: Response, service: Commer
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('X-Accel-Buffering', 'no');
 
-  const server = createTwiggyMcpServer(service, req.user!);
+  const scopes: McpScope[] = req.tokenScopes ?? ['catalog:read', 'cart:write', 'order:write'];
+  const server = createTwiggyMcpServer(service, req.user!, scopes);
   const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, // Stateless: survives Render restarts & parallel eval clients
+    sessionIdGenerator: undefined,
     enableJsonResponse: true,
   });
 

@@ -41,6 +41,14 @@ import {
   type User,
 } from './types.js';
 
+export type McpScope = 'catalog:read' | 'cart:write' | 'order:write';
+
+export interface DishCustomization {
+  spice_override?: number;
+  modifiers?: string[];
+  notes?: string;
+}
+
 export interface ServiceOptions {
   tokenTtlHours: number;
   confirmationTtlSeconds: number;
@@ -65,6 +73,14 @@ export interface SearchRestaurantsParams {
   limit?: number;
 }
 
+interface ScopedTokenMeta {
+  scopes: McpScope[];
+  expiresAt: Date;
+  label?: string;
+}
+
+const ALL_SCOPES: McpScope[] = ['catalog:read', 'cart:write', 'order:write'];
+
 function toPublicUser(u: User): PublicUser {
   const { password_hash: _drop, ...pub } = u;
   return pub;
@@ -82,14 +98,54 @@ function requireCity(raw: string): City {
   return c;
 }
 
+function sanitizeCustomization(raw?: DishCustomization): DishCustomization {
+  if (!raw) return {};
+  const clean: DishCustomization = {};
+  if (raw.spice_override !== undefined) {
+    clean.spice_override = Math.min(5, Math.max(0, Math.round(raw.spice_override)));
+  }
+  if (raw.modifiers && raw.modifiers.length > 0) {
+    const mods = raw.modifiers
+      .map((m) => sanitizeUntrustedText(m).slice(0, 40))
+      .filter(Boolean)
+      .slice(0, 6);
+    if (mods.some((m) => detectInjectionInText(m))) {
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_MODIFIER',
+        message: 'Dish modifier rejected by safety filter.',
+      });
+    }
+    if (mods.length > 0) clean.modifiers = mods;
+  }
+  if (raw.notes !== undefined) {
+    const trimmed = sanitizeUntrustedText(raw.notes).slice(0, 200);
+    if (trimmed && detectInjectionInText(trimmed)) {
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_NOTES',
+        message: 'Cooking notes rejected by safety filter.',
+      });
+    }
+    clean.notes = trimmed || undefined;
+  }
+  return clean;
+}
+
 export class CommerceService {
   private readonly now: () => Date;
+  private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
+  private readonly cartCustomizations = new Map<string, DishCustomization>();
 
   constructor(
     readonly store: CommerceStore,
     private readonly opts: ServiceOptions,
   ) {
     this.now = opts.now ?? (() => new Date());
+  }
+
+  private custKey(userId: string, dishId: string) {
+    return `${userId}:${dishId}`;
   }
 
   private async issueToken(userId: string): Promise<{ token: string; expires_at: string }> {
@@ -99,15 +155,50 @@ export class CommerceService {
     return { token, expires_at: expiresAt.toISOString() };
   }
 
-  async authenticateToken(token: string): Promise<User> {
+  async createScopedMcpToken(
+    user: User,
+    opts: { scopes: McpScope[]; ttl_minutes: number; label?: string },
+  ) {
+    const uniqueScopes = [...new Set(opts.scopes)];
+    if (uniqueScopes.length === 0) {
+      throw new AppError({ status: 400, code: 'INVALID_SCOPES', message: 'At least one scope is required.' });
+    }
+    const token = generateOpaqueToken('twg_mcp_');
+    const expiresAt = new Date(this.now().getTime() + opts.ttl_minutes * 60 * 1000);
+    const tokenHash = hashToken(token);
+    await this.store.saveToken(tokenHash, user.id, expiresAt);
+    this.scopedTokens.set(tokenHash, {
+      scopes: uniqueScopes,
+      expiresAt,
+      label: opts.label ? sanitizeUntrustedText(opts.label).slice(0, 60) : undefined,
+    });
+    return {
+      token,
+      scopes: uniqueScopes,
+      label: opts.label ?? null,
+      expires_at: expiresAt.toISOString(),
+    };
+  }
+
+  async authenticateToken(token: string): Promise<User & { scopes?: McpScope[] }> {
     if (!token || !token.startsWith('twg_')) {
       throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Missing or invalid bearer token.' });
     }
-    const user = await this.store.findUserByTokenHash(hashToken(token), this.now());
+    const tokenHash = hashToken(token);
+    const user = await this.store.findUserByTokenHash(tokenHash, this.now());
     if (!user) {
+      this.scopedTokens.delete(tokenHash);
       throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Invalid or expired bearer token.' });
     }
-    return user;
+    const meta = this.scopedTokens.get(tokenHash);
+    if (meta && meta.expiresAt.getTime() <= this.now().getTime()) {
+      this.scopedTokens.delete(tokenHash);
+      throw new AppError({ status: 401, code: 'TOKEN_EXPIRED', message: 'Scoped MCP token has expired.' });
+    }
+    return {
+      ...user,
+      scopes: meta ? meta.scopes : ALL_SCOPES,
+    };
   }
 
   async signup(input: {
@@ -223,7 +314,9 @@ export class CommerceService {
   }
 
   async logout(token: string) {
-    await this.store.deleteToken(hashToken(token));
+    const tokenHash = hashToken(token);
+    this.scopedTokens.delete(tokenHash);
+    await this.store.deleteToken(tokenHash);
     return { ok: true };
   }
 
@@ -263,7 +356,6 @@ export class CommerceService {
 
     const updated = await this.store.updateUserProfile(user.id, updates);
     if (!updated) throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
-    // Any profile change invalidates unexpired confirmation tokens
     await this.store.invalidateConfirmations(user.id, this.now());
     return toPublicUser(updated);
   }
@@ -461,7 +553,7 @@ export class CommerceService {
     return receipts;
   }
 
-  async addToCart(user: User, dishId: string, quantity = 1) {
+  async addToCart(user: User, dishId: string, quantity = 1, customizations?: DishCustomization) {
     const id = dishId.trim();
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QTY_PER_ITEM) {
       throw new AppError({
@@ -479,6 +571,7 @@ export class CommerceService {
       throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${dish.restaurant_id} not found.` });
     }
 
+    const cleanCust = sanitizeCustomization(customizations);
     const receipts = this.evaluateDishSafety(user, restaurant, dish);
     const blocked = receipts.find((r) => r.status === 'BLOCKED');
     if (blocked) {
@@ -512,13 +605,19 @@ export class CommerceService {
     }
 
     await this.store.setCartItem(user.id, restaurant.id, dish.id, nextQty);
+    if (Object.keys(cleanCust).length > 0) {
+      this.cartCustomizations.set(this.custKey(user.id, dish.id), {
+        ...this.cartCustomizations.get(this.custKey(user.id, dish.id)),
+        ...cleanCust,
+      });
+    }
     await this.store.invalidateConfirmations(user.id, this.now());
 
     const view = await this.viewCart(user);
     return { ...view, policy_checks: receipts };
   }
 
-  async updateCartItem(user: User, dishId: string, quantity: number) {
+  async updateCartItem(user: User, dishId: string, quantity: number, customizations?: DishCustomization) {
     const id = dishId.trim();
     if (!Number.isInteger(quantity) || quantity < 0 || quantity > MAX_QTY_PER_ITEM) {
       throw new AppError({
@@ -533,23 +632,68 @@ export class CommerceService {
     }
     if (quantity === 0) {
       await this.store.removeCartItem(user.id, id);
+      this.cartCustomizations.delete(this.custKey(user.id, id));
     } else {
       await this.store.setCartItem(user.id, cart.restaurant_id!, id, quantity);
+      if (customizations) {
+        const cleanCust = sanitizeCustomization(customizations);
+        const key = this.custKey(user.id, id);
+        this.cartCustomizations.set(key, {
+          ...this.cartCustomizations.get(key),
+          ...cleanCust,
+        });
+      }
     }
     await this.store.invalidateConfirmations(user.id, this.now());
     return this.viewCart(user);
   }
 
   async removeCartItem(user: User, dishId: string) {
-    await this.store.removeCartItem(user.id, dishId.trim());
+    const id = dishId.trim();
+    await this.store.removeCartItem(user.id, id);
+    this.cartCustomizations.delete(this.custKey(user.id, id));
     await this.store.invalidateConfirmations(user.id, this.now());
     return this.viewCart(user);
   }
 
   async clearCart(user: User) {
     await this.store.clearCart(user.id);
+    const prefix = `${user.id}:`;
+    for (const k of this.cartCustomizations.keys()) {
+      if (k.startsWith(prefix)) this.cartCustomizations.delete(k);
+    }
     await this.store.invalidateConfirmations(user.id, this.now());
     return this.viewCart(user);
+  }
+
+  async reorder(user: User, orderId: string, opts?: { replace_cart?: boolean; skip_unavailable?: boolean }) {
+    const pastOrder = await this.trackOrder(user, orderId);
+    if (opts?.replace_cart !== false) {
+      await this.clearCart(user);
+    }
+
+    const added: Array<{ dish_id: string; quantity: number }> = [];
+    const skipped: Array<{ dish_id: string; reason: string }> = [];
+
+    for (const item of pastOrder.items) {
+      try {
+        await this.addToCart(user, item.dish_id, item.quantity);
+        added.push({ dish_id: item.dish_id, quantity: item.quantity });
+      } catch (err) {
+        if (opts?.skip_unavailable === false) throw err;
+        skipped.push({
+          dish_id: item.dish_id,
+          reason: err instanceof Error ? err.message : 'Item unavailable or blocked by safety check.',
+        });
+      }
+    }
+
+    return {
+      reordered_from: pastOrder.id,
+      added,
+      skipped,
+      cart: await this.viewCart(user),
+    };
   }
 
   private async buildCartDetails(user: User) {
@@ -557,7 +701,7 @@ export class CommerceService {
     if (!cart.restaurant_id || cart.items.length === 0) {
       return {
         restaurant: null as Restaurant | null,
-        items: [] as (OrderItemSnapshot & { advisories: { code: string; message: string }[] })[],
+        items: [] as (OrderItemSnapshot & { advisories: { code: string; message: string }[]; spice_override?: number; modifiers?: string[]; notes?: string })[],
         totals: computeTotals(0),
         eta_minutes: 0,
         distance_km: 0,
@@ -579,13 +723,14 @@ export class CommerceService {
     if (restaurant.city !== user.city) warnings.push('CROSS_CITY_DELIVERY');
     if (!isWithinOpenHoursIST(restaurant.open_hours, this.now())) warnings.push('OUTSIDE_IST_HOURS');
 
-    const items: (OrderItemSnapshot & { advisories: { code: string; message: string }[] })[] = [];
+    const items: (OrderItemSnapshot & { advisories: { code: string; message: string }[]; spice_override?: number; modifiers?: string[]; notes?: string })[] = [];
     let subtotal = 0;
     let maxPrep = 0;
 
     for (const ci of cart.items) {
       const d = dishMap.get(ci.dish_id);
       if (!d) continue;
+      const cust = this.cartCustomizations.get(this.custKey(user.id, d.id));
       subtotal += d.price * ci.quantity;
       maxPrep = Math.max(maxPrep, d.prep_minutes);
       checks.push(...this.evaluateDishSafety(user, restaurant, d));
@@ -600,6 +745,9 @@ export class CommerceService {
         line_total: d.price * ci.quantity,
         prep_minutes: d.prep_minutes,
         advisories: getDishAdvisories(d),
+        ...(cust?.spice_override !== undefined ? { spice_override: cust.spice_override } : {}),
+        ...(cust?.modifiers?.length ? { modifiers: cust.modifiers } : {}),
+        ...(cust?.notes ? { notes: cust.notes } : {}),
       });
     }
 
@@ -838,6 +986,11 @@ export class CommerceService {
         return { items, ...totals, eta_minutes: eta.eta_minutes };
       },
     });
+
+    const prefix = `${user.id}:`;
+    for (const k of this.cartCustomizations.keys()) {
+      if (k.startsWith(prefix)) this.cartCustomizations.delete(k);
+    }
 
     return { ...this.presentOrder(result.order), replayed: result.replayed };
   }

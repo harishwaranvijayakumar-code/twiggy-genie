@@ -12,11 +12,14 @@ import { createRateLimiter } from './security.js';
 import type { CommerceService } from './service.js';
 import { AppError, type User } from './types.js';
 
+export type McpScope = 'catalog:read' | 'cart:write' | 'order:write';
+
 declare global {
   namespace Express {
     interface Request {
       user?: User;
       bearerToken?: string;
+      tokenScopes?: McpScope[];
     }
   }
 }
@@ -29,6 +32,7 @@ export interface CreateAppOptions {
 }
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
+const McpScopeEnum = z.enum(['catalog:read', 'cart:write', 'order:write']);
 
 const SignupSchema = z.object({
   email: z.string().email(),
@@ -59,6 +63,12 @@ const EvalTokenSchema = z.object({
   name: z.string().max(80).optional(),
 });
 
+const MintMcpTokenSchema = z.object({
+  scopes: z.array(McpScopeEnum).min(1).default(['catalog:read']),
+  ttl_minutes: z.number().int().min(5).max(1440).default(60),
+  label: z.string().trim().min(1).max(60).optional(),
+});
+
 const ProfilePatchSchema = z.object({
   name: z.string().min(1).max(80).optional(),
   address: z.string().min(3).max(240).optional(),
@@ -73,10 +83,21 @@ const ProfilePatchSchema = z.object({
 const AddCartSchema = z.object({
   dish_id: z.string().regex(/^D\d{4}$/),
   quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1),
+  spice_override: z.number().int().min(0).max(5).optional(),
+  modifiers: z.array(z.string().trim().min(1).max(40)).max(6).default([]),
+  notes: z.string().trim().max(200).optional(),
 });
 
 const UpdateCartSchema = z.object({
   quantity: z.number().int().min(0).max(MAX_QTY_PER_ITEM),
+  spice_override: z.number().int().min(0).max(5).optional(),
+  modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+  notes: z.string().trim().max(200).optional(),
+});
+
+const ReorderSchema = z.object({
+  replace_cart: z.boolean().default(true),
+  skip_unavailable: z.boolean().default(true),
 });
 
 const PreviewSchema = z.object({
@@ -151,8 +172,15 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
         throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Authorization: Bearer <token> required.' });
       }
       const token = auth.slice(7).trim();
-      req.user = await service.authenticateToken(token);
+      const user = await service.authenticateToken(token);
+      req.user = user;
       req.bearerToken = token;
+      // Full-access default for existing session tokens; scoped MCP tokens override this.
+      req.tokenScopes = (user as User & { scopes?: McpScope[] }).scopes ?? [
+        'catalog:read',
+        'cart:write',
+        'order:write',
+      ];
       next();
     } catch (err) {
       if (setWwwAuth && err instanceof AppError && err.status === 401) {
@@ -210,6 +238,25 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   app.post('/api/eval/token', evalLimit, async (req, res) => {
     const body = EvalTokenSchema.parse(req.body);
     res.status(201).json(await service.createEvalToken(body));
+  });
+
+  // --- Scoped MCP Token Minting ---
+  app.post('/api/mcp/tokens', authLimit, requireAuth, async (req, res) => {
+    const body = MintMcpTokenSchema.parse(req.body ?? {});
+    const svc = service as CommerceService & {
+      createScopedMcpToken?: (
+        user: User,
+        opts: { scopes: McpScope[]; ttl_minutes: number; label?: string },
+      ) => Promise<unknown>;
+    };
+    if (!svc.createScopedMcpToken) {
+      throw new AppError({
+        status: 501,
+        code: 'NOT_IMPLEMENTED',
+        message: 'Add createScopedMcpToken() in src/service.ts to mint scoped MCP tokens.',
+      });
+    }
+    res.status(201).json(await svc.createScopedMcpToken(req.user!, body));
   });
 
   app.get('/api/profile', requireAuth, async (req, res) => {
@@ -270,12 +317,28 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   app.post('/api/cart/items', requireAuth, async (req, res) => {
     const body = AddCartSchema.parse(req.body);
-    res.status(201).json(await service.addToCart(req.user!, body.dish_id, body.quantity));
+    const customizations = {
+      ...(body.spice_override !== undefined ? { spice_override: body.spice_override } : {}),
+      ...(body.modifiers.length > 0 ? { modifiers: body.modifiers } : {}),
+      ...(body.notes ? { notes: body.notes } : {}),
+    };
+    const svc = service as CommerceService & {
+      addToCart: (user: User, dishId: string, qty: number, opts?: typeof customizations) => Promise<unknown>;
+    };
+    res.status(201).json(await svc.addToCart(req.user!, body.dish_id, body.quantity, customizations));
   });
 
   app.patch('/api/cart/items/:dishId', requireAuth, async (req, res) => {
     const body = UpdateCartSchema.parse(req.body);
-    res.json(await service.updateCartItem(req.user!, String(req.params.dishId), body.quantity));
+    const customizations = {
+      ...(body.spice_override !== undefined ? { spice_override: body.spice_override } : {}),
+      ...(body.modifiers !== undefined ? { modifiers: body.modifiers } : {}),
+      ...(body.notes !== undefined ? { notes: body.notes } : {}),
+    };
+    const svc = service as CommerceService & {
+      updateCartItem: (user: User, dishId: string, qty: number, opts?: typeof customizations) => Promise<unknown>;
+    };
+    res.json(await svc.updateCartItem(req.user!, String(req.params.dishId), body.quantity, customizations));
   });
 
   app.delete('/api/cart/items/:dishId', requireAuth, async (req, res) => {
@@ -306,6 +369,41 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   app.get('/api/orders/:id', requireAuth, async (req, res) => {
     res.json(await service.trackOrder(req.user!, String(req.params.id)));
+  });
+
+  // --- One-Tap Reorder ---
+  app.post('/api/orders/:id/reorder', requireAuth, async (req, res) => {
+    const body = ReorderSchema.parse(req.body ?? {});
+    const orderId = String(req.params.id);
+    const pastOrder = await service.trackOrder(req.user!, orderId);
+
+    if (body.replace_cart) {
+      await service.clearCart(req.user!);
+    }
+
+    const added: Array<{ dish_id: string; quantity: number }> = [];
+    const skipped: Array<{ dish_id: string; reason: string }> = [];
+
+    const items = (pastOrder as { items?: Array<{ dish_id: string; quantity: number }> }).items ?? [];
+    for (const item of items) {
+      try {
+        await service.addToCart(req.user!, item.dish_id, item.quantity);
+        added.push({ dish_id: item.dish_id, quantity: item.quantity });
+      } catch (err) {
+        if (!body.skip_unavailable) throw err;
+        skipped.push({
+          dish_id: item.dish_id,
+          reason: err instanceof Error ? err.message : 'Item unavailable or blocked by safety check.',
+        });
+      }
+    }
+
+    res.json({
+      reordered_from: orderId,
+      added,
+      skipped,
+      cart: await service.viewCart(req.user!),
+    });
   });
 
   // --- M3A: SSE Live Order Tracking (Bearer header auth via fetch streaming) ---

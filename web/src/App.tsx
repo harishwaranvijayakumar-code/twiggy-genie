@@ -1364,6 +1364,20 @@ export default function App() {
 
             {exp && m.traces && (
               <div className="trace-drawer">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <span style={{ fontSize: '0.72rem', opacity: 0.75 }}>TOOL TRACE ({m.traces.length})</span>
+                  <button
+                    type="button"
+                    className="tag-mono"
+                    style={{ fontSize: '0.7rem', cursor: 'pointer' }}
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(JSON.stringify(m.traces, null, 2)).catch(() => {});
+                      showToast('Copied tool trace JSON');
+                    }}
+                  >
+                    Copy JSON
+                  </button>
+                </div>
                 {m.traces.map((tr) => (
                   <div key={tr.id}>
                     {tr.name}({JSON.stringify(tr.args)}) →{' '}
@@ -2149,6 +2163,14 @@ export default function App() {
                 {c}
               </button>
             ))}
+            <button
+              type="button"
+              className={`cuisine-tab ${jainOnly ? 'active' : ''}`}
+              onClick={() => setJainOnly(!jainOnly)}
+              title="Filter for Jain / no-onion-garlic friendly dishes"
+            >
+              Jain / Fasting
+            </button>
           </div>
 
           <div className="filter-grid">
@@ -2243,6 +2265,23 @@ export default function App() {
                     openMenu(menu.restaurant.id, next);
                   }}
                 />
+                {Array.isArray(menu.dishes) && menu.dishes.some((d: any) => d.eligible === false) && (
+                  <div className="v212-safe-alt-bar">
+                    <span>Some dishes here conflict with your active diet/allergen profile.</span>
+                    <button
+                      type="button"
+                      className="pill-ink pill-sm"
+                      onClick={() =>
+                        sendChat(
+                          `Show safe alternatives from ${menu.restaurant?.name ?? menu.restaurant?.id} that match my diet and allergen profile`,
+                          false,
+                        )
+                      }
+                    >
+                      Ask Genie for Safe Alternatives →
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -2813,8 +2852,17 @@ export default function App() {
                   },
                 },
                 {
+                  id: 'r013',
+                  title: '5. R013 Closed Kitchen Gate',
+                  desc: 'Verifies ordering D0301 from a closed kitchen is rejected server-side.',
+                  action: () => {
+                    setDemoDone((d) => ({ ...d, r013: true }));
+                    runProofCard('closed_r013');
+                  },
+                },
+                {
                   id: 'orders',
-                  title: '5. Live SSE Orders & CSV Export',
+                  title: '6. Live SSE Orders & CSV Export',
                   desc: 'Opens order history, spend analytics, filters & ratings.',
                   action: () => {
                     setDemoDone((d) => ({ ...d, orders: true }));

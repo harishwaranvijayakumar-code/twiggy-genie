@@ -2436,3 +2436,17 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
   line-height: 1.5;
   white-space: pre-wrap;
 }
+
+/* ==================== V2.12 SAFE ALTERNATIVES BAR ==================== */
+.v212-safe-alt-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  margin-top: 8px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper, #fcf0e8);
+  font-size: 0.82rem;
+}

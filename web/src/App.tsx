@@ -12,6 +12,7 @@ import {
   Download,
   Flame,
   Heart,
+  Keyboard,
   Mic,
   MicOff,
   Printer,
@@ -222,6 +223,9 @@ export default function App() {
   const [demoOpen, setDemoOpen] = useState(false);
   const [demoDone, setDemoDone] = useState<Record<string, boolean>>({});
 
+  // V2.10 Keyboard Shortcut Cheatsheet
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
   const [acctOpen, setAcctOpen] = useState(false);
@@ -252,6 +256,27 @@ export default function App() {
       try { localStorage.setItem('twg_order_ratings', JSON.stringify(next)); } catch {}
       return next;
     });
+  };
+
+  const handleCopyDemoReport = async () => {
+    const rated = Object.values(orderRatings).filter((r) => r.stars > 0);
+    const avgRating = rated.length
+      ? (rated.reduce((acc, r) => acc + r.stars, 0) / rated.length).toFixed(1)
+      : 'N/A';
+    const checkLines = PROOF_CARDS.map((pc) => {
+      const res = proofResults[pc.id];
+      return `- **${pc.code} (${pc.label})**: ${res ? `${res.outcome} (${res.duration_ms}ms)` : 'Not run yet'}`;
+    });
+    const report = [
+      '### Twiggy Genie — Live Session Snapshot',
+      `- **City / Diet:** ${profile?.city ?? 'Bengaluru'} · ${profile?.diet ?? 'Guest'}`,
+      `- **Active Allergens:** ${profile?.allergens?.length ? profile.allergens.join(', ') : 'None'}`,
+      `- **Orders:** ${totalOrdersCount} · **Total Spent:** ₹${totalSpent} · **Avg Rating:** ${avgRating}`,
+      '- **Guardrail Checks:**',
+      ...checkLines,
+    ].join('\n');
+    await navigator.clipboard?.writeText(report).catch(() => {});
+    showToast('Copied Markdown demo report to clipboard!');
   };
 
   const toggleFav = (dishId: string) => {
@@ -1051,7 +1076,20 @@ export default function App() {
         setAcctOpen(false);
         setAdvOpen(false);
         setDemoOpen(false);
+        setShortcutsOpen(false);
         return;
+      }
+      if (e.key === '?' && !typing) {
+        e.preventDefault();
+        setShortcutsOpen((s) => !s);
+        return;
+      }
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const keyMap: Record<string, View> = { '1': 'home', '2': 'menu', '3': 'chat', '4': 'cart', '5': 'orders' };
+        if (keyMap[e.key]) {
+          setView(keyMap[e.key]);
+          return;
+        }
       }
       if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
         e.preventDefault();
@@ -1399,7 +1437,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* ==================== EDITORIAL HOME VIEW (Exact reference rhythm!) ==================== */}
+      {/* ==================== EDITORIAL HOME VIEW ==================== */}
       {view === 'home' && (
         <main style={{ flex: 1 }}>
           {/* 1. HERO HEADLINE + FULL FEAST FRAME */}
@@ -2311,6 +2349,31 @@ export default function App() {
             )}
           </div>
 
+          {/* V2.10 Dietary & Spice Summary Pill */}
+          {cartCount > 0 && (() => {
+            const items: any[] = Array.isArray(cart?.items) ? cart.items : [];
+            const maxSpice = items.reduce((m, it) => Math.max(m, Number(it?.spice_level ?? it?.dish?.spice_level ?? 0)), 0);
+            const vegCount = items.filter((it) => String(it?.veg_type ?? it?.dish?.veg_type ?? '').toUpperCase() === 'VEG').length;
+            const nonVegCount = items.length - vegCount;
+            return (
+              <div className="v210-cart-summary-pill">
+                <span className="v210-pill-item">
+                  <ShieldCheck size={14} />
+                  {profile?.allergens?.length
+                    ? `Allergen-clear (No ${profile.allergens.join(', ')})`
+                    : 'No active allergen blocks'}
+                </span>
+                <span className="v210-pill-item">
+                  <Flame size={14} />
+                  Max spice: {maxSpice > 0 ? `${maxSpice}/5` : 'Mild / N/A'}
+                </span>
+                <span className="v210-pill-item">
+                  Veg: {vegCount} · Non-veg/Other: {nonVegCount}
+                </span>
+              </div>
+            );
+          })()}
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <CartEditorialCard
               cart={cart}
@@ -2514,6 +2577,7 @@ export default function App() {
             <div className="ed-footer-list">
               <button type="button" onClick={copyMcpUrl}>Copy /mcp URL</button>
               <button type="button" onClick={() => window.open('/healthz', '_blank')}>Healthz Status</button>
+              <button type="button" onClick={() => setShortcutsOpen(true)}>Shortcuts (?)</button>
             </div>
           </div>
           <div>
@@ -2648,7 +2712,55 @@ export default function App() {
                 </div>
               ))}
             </div>
+            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="button" className="pill-ink pill-sm" onClick={handleCopyDemoReport}>
+                <Copy size={13} /> Copy Demo Report (Markdown)
+              </button>
+            </div>
           </aside>
+        </div>
+      )}
+
+      {shortcutsOpen && (
+        <div className="v29-drawer-backdrop" onClick={() => setShortcutsOpen(false)}>
+          <div
+            className="v210-shortcuts-modal"
+            role="dialog"
+            aria-label="Keyboard shortcuts"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex-between" style={{ marginBottom: 12 }}>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '1.05rem' }}>
+                <Keyboard size={18} /> Keyboard Shortcuts
+              </strong>
+              <button
+                type="button"
+                className="ed-icon-btn"
+                aria-label="Close shortcuts"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="v210-shortcuts-grid">
+              {[
+                ['/', 'Focus search / Ask Genie input'],
+                ['Ctrl / Cmd + K', 'Focus prompt anywhere'],
+                ['?', 'Toggle this cheatsheet'],
+                ['Esc', 'Close any open drawer or modal'],
+                ['1', 'Jump to Home'],
+                ['2', 'Jump to Browse Menu'],
+                ['3', 'Jump to Genie Chat'],
+                ['4', 'Jump to Your Bag'],
+                ['5', 'Jump to Orders'],
+              ].map(([key, desc]) => (
+                <div key={key} className="v210-shortcut-row">
+                  <kbd className="v210-kbd">{key}</kbd>
+                  <span>{desc}</span>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 

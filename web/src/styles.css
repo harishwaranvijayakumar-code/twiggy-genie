@@ -2315,3 +2315,58 @@ input, select, textarea { accent-color: var(--red); caret-color: var(--red); }
 .v29-demo-step.done {
   border-color: var(--red);
 }
+
+/* ==================== V2.10 CART SUMMARY PILL & SHORTCUTS MODAL ==================== */
+.v210-cart-summary-pill {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper, #fff);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.v210-pill-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v210-shortcuts-modal {
+  margin: auto;
+  width: min(440px, 92vw);
+  background: var(--paper, #fcf0e8);
+  border: 2px solid var(--ink);
+  padding: 20px;
+}
+
+.v210-shortcuts-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.v210-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--ink-soft);
+  font-size: 0.86rem;
+}
+
+.v210-kbd {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border: 1.5px solid var(--ink);
+  background: #fff;
+  color: var(--ink);
+}

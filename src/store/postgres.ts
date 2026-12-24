@@ -1,5 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import pg from 'pg';
 import {
@@ -18,6 +17,50 @@ import {
 } from '../types.js';
 
 const { Pool } = pg;
+
+const ALLOWED_PROFILE_COLUMNS = [
+  'name',
+  'address',
+  'city',
+  'lat',
+  'lng',
+  'diet',
+  'allergens',
+  'default_budget',
+] as const;
+
+function mapRestaurant(row: Record<string, any>): Restaurant {
+  return {
+    ...row,
+    id: row.id,
+    name: row.name,
+    city: row.city,
+    cuisine: row.cuisine,
+    description: row.description,
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    rating: Number(row.rating),
+    open_hours: row.open_hours,
+    is_open: Boolean(row.is_open),
+    price_band: Number(row.price_band),
+  };
+}
+
+function mapDish(row: Record<string, any>): Dish {
+  return {
+    ...row,
+    id: row.id,
+    restaurant_id: row.restaurant_id,
+    name: row.name,
+    veg_type: row.veg_type,
+    jain_friendly: Boolean(row.jain_friendly),
+    spice_level: Number(row.spice_level),
+    allergens: row.allergens ?? [],
+    price: Number(row.price),
+    prep_minutes: Number(row.prep_minutes),
+    rating: Number(row.rating),
+  };
+}
 
 function mapUser(row: Record<string, any>): User {
   return {
@@ -84,6 +127,10 @@ export class PostgresStore implements CommerceStore {
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 15_000,
     });
+    // Prevent unhandled idle connection errors (common on serverless Postgres like Neon) from crashing Node
+    this.pool.on('error', (err) => {
+      console.warn('[postgres] idle client error:', err.message.replace(/\s+/g, ' '));
+    });
   }
 
   async migrate(migrationsDir = join(process.cwd(), 'migrations')): Promise<void> {
@@ -105,16 +152,27 @@ export class PostgresStore implements CommerceStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      for (const r of restaurants) {
+      // Batch restaurants in chunks of 100 for fast Neon startup
+      for (let i = 0; i < restaurants.length; i += 100) {
+        const chunk = restaurants.slice(i, i + 100);
+        const values: unknown[] = [];
+        const placeholders = chunk.map((r, idx) => {
+          const b = idx * 11;
+          values.push(
+            r.id, r.name, r.city, r.cuisine, r.description,
+            r.lat, r.lng, r.rating, r.open_hours, r.is_open, r.price_band,
+          );
+          return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
+        });
         await client.query(
           `INSERT INTO restaurants (id, name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           VALUES ${placeholders.join(',')}
            ON CONFLICT (id) DO UPDATE SET
              name = EXCLUDED.name, city = EXCLUDED.city, cuisine = EXCLUDED.cuisine,
              description = EXCLUDED.description, lat = EXCLUDED.lat, lng = EXCLUDED.lng,
              rating = EXCLUDED.rating, open_hours = EXCLUDED.open_hours,
              is_open = EXCLUDED.is_open, price_band = EXCLUDED.price_band`,
-          [r.id, r.name, r.city, r.cuisine, r.description, r.lat, r.lng, r.rating, r.open_hours, r.is_open, r.price_band],
+          values,
         );
       }
       // Batch dishes in chunks of 250 for fast Neon startup
@@ -127,7 +185,7 @@ export class PostgresStore implements CommerceStore {
             d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly,
             d.spice_level, d.allergens, d.price, d.prep_minutes, d.rating,
           );
-          return `($${b+1},$${b+2},$${b+3},$${b+4},$${b+5},$${b+6},$${b+7},$${b+8},$${b+9},$${b+10})`;
+          return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10})`;
         });
         await client.query(
           `INSERT INTO dishes (id, restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating)
@@ -142,7 +200,7 @@ export class PostgresStore implements CommerceStore {
       }
       await client.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -157,35 +215,33 @@ export class PostgresStore implements CommerceStore {
 
   async listRestaurants(): Promise<Restaurant[]> {
     const { rows } = await this.pool.query('SELECT * FROM restaurants ORDER BY id ASC');
-    return rows.map((r) => ({ ...r, lat: Number(r.lat), lng: Number(r.lng), rating: Number(r.rating), price_band: Number(r.price_band) }));
+    return rows.map(mapRestaurant);
   }
 
   async getRestaurant(id: string): Promise<Restaurant | null> {
     const { rows } = await this.pool.query('SELECT * FROM restaurants WHERE id = $1', [id]);
-    const r = rows[0];
-    return r ? { ...r, lat: Number(r.lat), lng: Number(r.lng), rating: Number(r.rating), price_band: Number(r.price_band) } : null;
+    return rows[0] ? mapRestaurant(rows[0]) : null;
   }
 
   async listDishesByRestaurant(restaurantId: string): Promise<Dish[]> {
     const { rows } = await this.pool.query('SELECT * FROM dishes WHERE restaurant_id = $1 ORDER BY id ASC', [restaurantId]);
-    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+    return rows.map(mapDish);
   }
 
   async listAllDishes(): Promise<Dish[]> {
     const { rows } = await this.pool.query('SELECT * FROM dishes ORDER BY id ASC');
-    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+    return rows.map(mapDish);
   }
 
   async getDish(id: string): Promise<Dish | null> {
     const { rows } = await this.pool.query('SELECT * FROM dishes WHERE id = $1', [id]);
-    const d = rows[0];
-    return d ? { ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] } : null;
+    return rows[0] ? mapDish(rows[0]) : null;
   }
 
   async getDishesByIds(ids: string[]): Promise<Dish[]> {
     if (ids.length === 0) return [];
     const { rows } = await this.pool.query('SELECT * FROM dishes WHERE id = ANY($1::text[])', [ids]);
-    return rows.map((d) => ({ ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }));
+    return rows.map(mapDish);
   }
 
   async createUser(user: User): Promise<User> {
@@ -194,7 +250,7 @@ export class PostgresStore implements CommerceStore {
         `INSERT INTO users (id, email, password_hash, name, address, city, lat, lng, diet, allergens, default_budget, is_eval, is_guest)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
         [
-          user.id, user.email.toLowerCase(), user.password_hash, user.name, user.address,
+          user.id, user.email.trim().toLowerCase(), user.password_hash, user.name, user.address,
           user.city, user.lat, user.lng, user.diet, user.allergens, user.default_budget,
           user.is_eval, user.is_guest,
         ],
@@ -209,7 +265,7 @@ export class PostgresStore implements CommerceStore {
   }
 
   async findUserByEmail(email: string): Promise<User | null> {
-    const { rows } = await this.pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE email = $1', [email.trim().toLowerCase()]);
     return rows[0] ? mapUser(rows[0]) : null;
   }
 
@@ -222,14 +278,15 @@ export class PostgresStore implements CommerceStore {
     id: string,
     patch: Partial<Pick<User, 'name' | 'address' | 'city' | 'lat' | 'lng' | 'diet' | 'allergens' | 'default_budget'>>,
   ): Promise<User | null> {
-    const keys = Object.keys(patch) as (keyof typeof patch)[];
-    if (keys.length === 0) return this.findUserById(id);
     const sets: string[] = [];
     const vals: unknown[] = [];
-    keys.forEach((k, i) => {
-      sets.push(`${k} = $${i + 1}`);
-      vals.push(patch[k]);
-    });
+    for (const col of ALLOWED_PROFILE_COLUMNS) {
+      const value = patch[col];
+      if (value === undefined) continue;
+      vals.push(value);
+      sets.push(`${col} = $${vals.length}`);
+    }
+    if (sets.length === 0) return this.findUserById(id);
     vals.push(id);
     const { rows } = await this.pool.query(
       `UPDATE users SET ${sets.join(', ')} WHERE id = $${vals.length} RETURNING *`,
@@ -279,7 +336,30 @@ export class PostgresStore implements CommerceStore {
       await client.query('BEGIN');
       await client.query(
         `INSERT INTO carts (user_id, restaurant_id, updated_at) VALUES ($1,$2,NOW())
-         ON CONFLICT (user_id) DO UPDATE SET restaurant_id = EXCLUDED.restaurant_id, updated_at = NOW()`,
+         ON CONFLICT (user_id) DO NOTHING`,
+        [userId, restaurantId],
+      );
+      const cartRow = await client.query(
+        'SELECT restaurant_id FROM carts WHERE user_id = $1 FOR UPDATE',
+        [userId],
+      );
+      const currentRestId: string | null = cartRow.rows[0]?.restaurant_id ?? null;
+      if (currentRestId && currentRestId !== restaurantId) {
+        const countRes = await client.query(
+          'SELECT COUNT(*)::int AS c FROM cart_items WHERE cart_user_id = $1',
+          [userId],
+        );
+        if ((countRes.rows[0]?.c ?? 0) > 0) {
+          throw new AppError({
+            status: 409,
+            code: 'RESTAURANT_MISMATCH',
+            message: `Cart already contains items from ${currentRestId}. Clear the cart before ordering from ${restaurantId}.`,
+            details: { current_restaurant_id: currentRestId, requested_restaurant_id: restaurantId },
+          });
+        }
+      }
+      const updatedCart = await client.query(
+        'UPDATE carts SET restaurant_id = $2, updated_at = NOW() WHERE user_id = $1 RETURNING updated_at',
         [userId, restaurantId],
       );
       await client.query(
@@ -287,55 +367,87 @@ export class PostgresStore implements CommerceStore {
          ON CONFLICT (cart_user_id, dish_id) DO UPDATE SET quantity = EXCLUDED.quantity`,
         [userId, dishId, quantity],
       );
+      const iRes = await client.query(
+        'SELECT dish_id, quantity FROM cart_items WHERE cart_user_id = $1 ORDER BY dish_id ASC',
+        [userId],
+      );
       await client.query('COMMIT');
+      return {
+        user_id: userId,
+        restaurant_id: restaurantId,
+        items: iRes.rows.map((r) => ({ dish_id: r.dish_id, quantity: Number(r.quantity) })),
+        updated_at: new Date(updatedCart.rows[0]!.updated_at),
+      };
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
-    return this.getCart(userId);
   }
 
   async removeCartItem(userId: string, dishId: string): Promise<CartRecord> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1 AND dish_id = $2', [userId, dishId]);
-      const rem = await client.query('SELECT COUNT(*)::int AS c FROM cart_items WHERE cart_user_id = $1', [userId]);
-      if (rem.rows[0].c === 0) {
-        await client.query('UPDATE carts SET restaurant_id = NULL, updated_at = NOW() WHERE user_id = $1', [userId]);
-      } else {
-        await client.query('UPDATE carts SET updated_at = NOW() WHERE user_id = $1', [userId]);
+      // Lock carts row first to match setCartItem/placeOrderAtomic lock order and avoid wiping restaurant_id mid-add
+      const cartRow = await client.query(
+        'SELECT restaurant_id FROM carts WHERE user_id = $1 FOR UPDATE',
+        [userId],
+      );
+      if (!cartRow.rows[0]) {
+        await client.query('COMMIT');
+        return { user_id: userId, restaurant_id: null, items: [], updated_at: new Date() };
       }
+      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1 AND dish_id = $2', [userId, dishId]);
+      const iRes = await client.query(
+        'SELECT dish_id, quantity FROM cart_items WHERE cart_user_id = $1 ORDER BY dish_id ASC',
+        [userId],
+      );
+      const nextRestaurantId: string | null = iRes.rows.length === 0 ? null : cartRow.rows[0].restaurant_id;
+      const updatedCart = await client.query(
+        'UPDATE carts SET restaurant_id = $2, updated_at = NOW() WHERE user_id = $1 RETURNING updated_at',
+        [userId, nextRestaurantId],
+      );
       await client.query('COMMIT');
+      return {
+        user_id: userId,
+        restaurant_id: nextRestaurantId,
+        items: iRes.rows.map((r) => ({ dish_id: r.dish_id, quantity: Number(r.quantity) })),
+        updated_at: new Date(updatedCart.rows[0]!.updated_at),
+      };
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
-    return this.getCart(userId);
   }
 
   async clearCart(userId: string): Promise<CartRecord> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1', [userId]);
-      await client.query(
+      const updatedCart = await client.query(
         `INSERT INTO carts (user_id, restaurant_id, updated_at) VALUES ($1,NULL,NOW())
-         ON CONFLICT (user_id) DO UPDATE SET restaurant_id = NULL, updated_at = NOW()`,
+         ON CONFLICT (user_id) DO UPDATE SET restaurant_id = NULL, updated_at = NOW()
+         RETURNING updated_at`,
         [userId],
       );
+      await client.query('DELETE FROM cart_items WHERE cart_user_id = $1', [userId]);
       await client.query('COMMIT');
+      return {
+        user_id: userId,
+        restaurant_id: null,
+        items: [],
+        updated_at: new Date(updatedCart.rows[0]!.updated_at),
+      };
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
     }
-    return this.getCart(userId);
   }
 
   async saveConfirmation(record: ConfirmationRecord): Promise<ConfirmationRecord> {
@@ -409,6 +521,25 @@ export class PostgresStore implements CommerceStore {
       }
       const confirmation = mapConfirmation(confRes.rows[0]);
 
+      // Check already-used confirmation before cart state so replays return 409 instead of EMPTY_CART
+      if (confirmation.used_at) {
+        if (input.idempotencyKey) {
+          const idemRes = await client.query(
+            'SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2',
+            [input.userId, input.idempotencyKey],
+          );
+          if (idemRes.rows[0]) {
+            await client.query('COMMIT');
+            return { order: mapOrder(idemRes.rows[0]), replayed: true };
+          }
+        }
+        throw new AppError({
+          status: 409,
+          code: 'CONFIRMATION_ALREADY_USED',
+          message: 'Confirmation ID has already been used.',
+        });
+      }
+
       const cartRes = await client.query('SELECT * FROM carts WHERE user_id = $1 FOR UPDATE', [input.userId]);
       if (!cartRes.rows[0]?.restaurant_id) {
         throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cart is empty.' });
@@ -429,26 +560,41 @@ export class PostgresStore implements CommerceStore {
 
       const rRes = await client.query('SELECT * FROM restaurants WHERE id = $1 FOR SHARE', [cart.restaurant_id]);
       if (!rRes.rows[0]) throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: 'Restaurant not found.' });
-      const restaurant: Restaurant = {
-        ...rRes.rows[0],
-        lat: Number(rRes.rows[0].lat),
-        lng: Number(rRes.rows[0].lng),
-        rating: Number(rRes.rows[0].rating),
-        price_band: Number(rRes.rows[0].price_band),
-      };
+      const restaurant = mapRestaurant(rRes.rows[0]);
 
       const dIds = cart.items.map((i) => i.dish_id);
       const dRes = await client.query('SELECT * FROM dishes WHERE id = ANY($1::text[])', [dIds]);
-      const dishesById = new Map<string, Dish>(
-        dRes.rows.map((d) => [d.id, { ...d, price: Number(d.price), prep_minutes: Number(d.prep_minutes), spice_level: Number(d.spice_level), rating: Number(d.rating), allergens: d.allergens ?? [] }]),
-      );
+      const dishesById = new Map<string, Dish>(dRes.rows.map((d) => [d.id, mapDish(d)]));
 
       const computed = input.validateSnapshot({ user, cart, restaurant, dishesById, confirmation });
 
-      await client.query('UPDATE order_confirmations SET used_at = $2 WHERE confirmation_id = $1', [
-        confirmation.confirmation_id,
-        input.now,
-      ]);
+      const markUsed = await client.query(
+        `UPDATE order_confirmations
+         SET used_at = $2
+         WHERE confirmation_id = $1
+           AND user_id = $3
+           AND used_at IS NULL
+           AND expires_at > $2`,
+        [confirmation.confirmation_id, input.now, user.id],
+      );
+      if (markUsed.rowCount !== 1) {
+        throw new AppError({
+          status: 409,
+          code: 'CONFIRMATION_ALREADY_USED',
+          message: 'Confirmation ID is no longer active or was already used.',
+        });
+      }
+
+      // Expire remaining unused previews (including stage-1 parent or sibling previews) for the consumed cart
+      await client.query(
+        `UPDATE order_confirmations
+         SET expires_at = $2
+         WHERE user_id = $1
+           AND confirmation_id <> $4
+           AND used_at IS NULL
+           AND expires_at > $3`,
+        [user.id, new Date(input.now.getTime() - 1000), input.now, confirmation.confirmation_id],
+      );
 
       const oRes = await client.query(
         `INSERT INTO orders (
@@ -468,7 +614,16 @@ export class PostgresStore implements CommerceStore {
       await client.query('COMMIT');
       return { order: mapOrder(oRes.rows[0]!), replayed: false };
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
+      if ((err as { code?: string })?.code === '23505' && input.idempotencyKey) {
+        const idemRes = await client.query(
+          'SELECT * FROM orders WHERE user_id = $1 AND idempotency_key = $2',
+          [input.userId, input.idempotencyKey],
+        );
+        if (idemRes.rows[0]) {
+          return { order: mapOrder(idemRes.rows[0]), replayed: true };
+        }
+      }
       throw err;
     } finally {
       client.release();
@@ -494,12 +649,34 @@ export class PostgresStore implements CommerceStore {
     status: OrderStatus,
     cancelledAt?: Date,
   ): Promise<OrderRecord | null> {
+    if (status === 'CANCELLED') {
+      const { rows } = await this.pool.query(
+        `UPDATE orders
+         SET status = 'CANCELLED', cancelled_at = COALESCE($3, cancelled_at, NOW())
+         WHERE id = $1 AND user_id = $2 AND status::text IN ('PLACED', 'ACCEPTED')
+         RETURNING *`,
+        [orderId, userId, cancelledAt ?? null],
+      );
+      if (rows[0]) return mapOrder(rows[0]);
+      const existing = await this.getOrderById(orderId, userId);
+      if (!existing) return null;
+      throw new AppError({
+        status: 409,
+        code: 'ORDER_NOT_CANCELLABLE',
+        message: `Order ${orderId} cannot be cancelled in status ${existing.status}.`,
+        details: { status: existing.status },
+      });
+    }
+
     const { rows } = await this.pool.query(
-      `UPDATE orders SET status = $3, cancelled_at = COALESCE($4, cancelled_at)
-       WHERE id = $1 AND user_id = $2 RETURNING *`,
+      `UPDATE orders
+       SET status = $3, cancelled_at = COALESCE($4, cancelled_at)
+       WHERE id = $1 AND user_id = $2 AND status::text NOT IN ('CANCELLED', 'DELIVERED')
+       RETURNING *`,
       [orderId, userId, status, cancelledAt ?? null],
     );
-    return rows[0] ? mapOrder(rows[0]) : null;
+    if (rows[0]) return mapOrder(rows[0]);
+    return this.getOrderById(orderId, userId);
   }
 
   async getPreferences(userId: string): Promise<UserPreference[]> {

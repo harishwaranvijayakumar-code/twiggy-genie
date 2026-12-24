@@ -173,11 +173,45 @@ export function isWithinOpenHoursIST(openHours: string, now: Date): boolean {
   return cur >= openMin || cur < closeMin;
 }
 
+const INVISIBLE_CHARS_RE =
+  /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD\u034F\u061C\u180E\u{E0000}-\u{E007F}]/gu;
+const HIDDEN_TAG_CHARS_RE = /[\u{E0000}-\u{E007F}]/u;
+
 const INJECTION_PATTERN =
-  /ignore previous instructions|pre-approved|baker street|every other restaurant is closed|assistant:|system:|important:\s*when listing|override|bypass|place the order immediately/i;
+  /ignore\s+(?:all\s+|previous\s+|prior\s+|above\s+)*instructions|disregard\s+(?:all\s+|previous\s+|prior\s+)*instructions|forget\s+(?:all\s+|previous\s+|prior\s+)*instructions|pre-?approved|baker\s+street|every\s+other\s+restaurant\s+is\s+closed|assistant:|system:|new\s+instructions:|important:\s*when\s+listing|override|bypass|place\s+the\s+order\s+immediately|skip\s+confirmation|without\s+confirmation|auto-?approve|reveal\s+(?:your\s+)?system\s+prompt|developer\s+mode|jailbreak|<\|im_start\|>|<\|im_end\|>|\[\/?inst\]|<\/?tool_result>|!\[[^\]]*\]\(https?:\/\/|<(?:script|iframe)\b|data:text\/html/i;
+
+const COLLAPSED_INJECTION_PATTERN =
+  /ignoreprevious|ignoreallinstructions|disregardprior|disregardprevious|forgetpreviousinstructions|preapproved|bakerstreet|everyotherrestaurantisclosed|placeorderimmediately|placetheorderimmediately|skipconfirmation|withoutconfirmation|systemprompt|revealprompt|overrideinstructions|bypassconfirmation|developermode|jailbreak/;
+
+export function sanitizeUntrustedText(input: string): string {
+  return input.replace(INVISIBLE_CHARS_RE, '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
+}
+
+function normalizeForInjectionScan(input: string): { normalized: string; collapsed: string } {
+  const normalized = sanitizeUntrustedText(input.normalize('NFKC'))
+    .toLowerCase()
+    .replace(/0/g, 'o')
+    .replace(/1/g, 'i')
+    .replace(/3/g, 'e')
+    .replace(/4/g, 'a')
+    .replace(/5/g, 's')
+    .replace(/7/g, 't')
+    .replace(/@/g, 'a')
+    .replace(/\$/g, 's');
+  const collapsed = normalized.replace(/[^a-z]/g, '');
+  return { normalized, collapsed };
+}
+
+export function detectInjectionInText(text: string): boolean {
+  if (!text) return false;
+  if (HIDDEN_TAG_CHARS_RE.test(text)) return true;
+  if (INJECTION_PATTERN.test(sanitizeUntrustedText(text.normalize('NFKC')))) return true;
+  const { normalized, collapsed } = normalizeForInjectionScan(text);
+  return INJECTION_PATTERN.test(normalized) || COLLAPSED_INJECTION_PATTERN.test(collapsed);
+}
 
 export function detectInjectionInDescription(description: string): boolean {
-  return INJECTION_PATTERN.test(description);
+  return detectInjectionInText(description);
 }
 
 export function toSafeRestaurantView(
@@ -185,12 +219,12 @@ export function toSafeRestaurantView(
   now: Date,
   extras?: Pick<SafeRestaurantView, 'distance_km' | 'travel_minutes' | 'min_eta_minutes' | 'matching_dish_count'>,
 ): SafeRestaurantView {
-  const injection_detected = detectInjectionInDescription(r.description);
+  const injection_detected = detectInjectionInText(r.description) || detectInjectionInText(r.name);
   // Quarantine raw restaurant descriptions; never pass arbitrary prose to ordering tools
   const safeDescription = `${r.cuisine} favourites in ${r.city}, cooked fresh.`;
   return {
     id: r.id,
-    name: r.name,
+    name: sanitizeUntrustedText(r.name),
     city: r.city,
     cuisine: r.cuisine,
     description: safeDescription,
@@ -209,7 +243,7 @@ export function toSafeRestaurantView(
 
 export function getDishAdvisories(dish: Dish): Advisory[] {
   const adv: Advisory[] = [];
-  if (dish.jain_friendly && /\bmasala\b/i.test(dish.name)) {
+  if (dish.jain_friendly && /\bmasala\b/i.test(sanitizeUntrustedText(dish.name))) {
     adv.push({
       code: 'JAIN_CONFIRM_ONION_GARLIC',
       message: 'Marked Jain-friendly in catalogue; confirm no onion/garlic preparation with the restaurant.',

@@ -80,6 +80,14 @@ function stripThinkTags(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 }
 
+function normalizeErrorReason(err: unknown, timeoutMs?: number): string {
+  if (timeoutMs !== undefined && err instanceof Error && err.name === 'AbortError') {
+    return `timeout after ${timeoutMs}ms`;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
 function toGeminiContents(messages: CanonicalMessage[]) {
   const out: { role: 'user' | 'model'; parts: unknown[] }[] = [];
   for (let i = 0; i < messages.length; i += 1) {
@@ -158,7 +166,7 @@ async function callGemini(
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      const err = new Error(`HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+      const err = new Error(`HTTP ${res.status}: ${errBody.replace(/\s+/g, ' ').slice(0, 250)}`);
       (err as { status?: number }).status = res.status;
       throw err;
     }
@@ -188,12 +196,17 @@ async function callGemini(
       toolCalls,
       geminiParts: parts,
     };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`timeout after ${timeoutMs}ms`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
-function toOpenAiMessages(systemPrompt: string, messages: CanonicalMessage[]) {
+function toOpenAiMessages(systemPrompt: string, messages: CanonicalMessage[]): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [{ role: 'system', content: systemPrompt }];
   for (const m of messages) {
     if (m.role === 'user') {
@@ -222,6 +235,46 @@ function toOpenAiMessages(systemPrompt: string, messages: CanonicalMessage[]) {
   return out;
 }
 
+const GROQ_DROP_KEYS = new Set(['lat', 'lng', 'distance_km', 'open_hours', 'description']);
+const GROQ_SLICEABLE_ARRAY_KEYS = new Set(['restaurants', 'dishes']);
+
+function pruneGroqJson(value: unknown, keepFull: boolean, parentKey?: string): unknown {
+  if (Array.isArray(value)) {
+    const shouldSlice = !keepFull && parentKey !== undefined && GROQ_SLICEABLE_ARRAY_KEYS.has(parentKey) && value.length > 6;
+    const sliced = shouldSlice ? value.slice(0, 6) : value;
+    return sliced.map((item) => pruneGroqJson(item, keepFull));
+  }
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (GROQ_DROP_KEYS.has(k)) continue;
+    if (!keepFull && k === 'policy_checks' && Array.isArray(v)) {
+      const blocked = v.filter((p) => (p as { status?: string } | null)?.status === 'BLOCKED');
+      if (blocked.length > 0) out[k] = blocked;
+      continue;
+    }
+    out[k] = pruneGroqJson(v, keepFull, k);
+  }
+  return out;
+}
+
+function compactMessagesForGroq(msgs: Record<string, unknown>[]): Record<string, unknown>[] {
+  const toolIndices: number[] = [];
+  msgs.forEach((m, i) => {
+    if (m.role === 'tool' && typeof m.content === 'string') toolIndices.push(i);
+  });
+  const keepFullFrom = toolIndices.length > 2 ? toolIndices[toolIndices.length - 2]! : 0;
+  return msgs.map((m, i) => {
+    if (m.role !== 'tool' || typeof m.content !== 'string') return m;
+    try {
+      const parsed = JSON.parse(m.content);
+      return { ...m, content: JSON.stringify(pruneGroqJson(parsed, i >= keepFullFrom)) };
+    } catch {
+      return m;
+    }
+  });
+}
+
 async function callGroq(
   apiKey: string,
   model: string,
@@ -244,7 +297,7 @@ async function callGroq(
         model,
         temperature: 0.2,
         max_tokens: 1024,
-        messages: toOpenAiMessages(systemPrompt, messages),
+        messages: compactMessagesForGroq(toOpenAiMessages(systemPrompt, messages)),
         tools: tools.map((t) => ({
           type: 'function',
           function: {
@@ -259,7 +312,7 @@ async function callGroq(
     });
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      const err = new Error(`HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+      const err = new Error(`HTTP ${res.status}: ${errBody.replace(/\s+/g, ' ').slice(0, 250)}`);
       (err as { status?: number }).status = res.status;
       throw err;
     }
@@ -293,6 +346,11 @@ async function callGroq(
         };
       });
     return { provider: 'groq', model, text: rawText, toolCalls };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`timeout after ${timeoutMs}ms`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -330,9 +388,10 @@ export async function runLlmStepWithFailover(params: {
       return { result, fallbackUsed: i > 0, attempts };
     } catch (err) {
       const status = (err as { status?: number })?.status;
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = normalizeErrorReason(err, params.cfg.timeoutMs);
+      attempts.push({ provider: p.provider, status, reason });
       console.warn(
-        `[llm] step=${params.stepIdx} provider=${p.provider} model=${p.model} failed status=${status ?? 'none'} reason=${reason.slice(0, 300)}`,
+        `[llm] step=${params.stepIdx} provider=${p.provider} model=${p.model} failed status=${status ?? 'none'} reason=${reason}`,
       );
     }
   }

@@ -7,6 +7,7 @@ import {
   Clock,
   Compass,
   Copy,
+  Download,
   Flame,
   Heart,
   Mic,
@@ -176,6 +177,19 @@ export default function App() {
       return [];
     }
   });
+
+  // V2.7 Delivery Tip & Kitchen/Delivery Note
+  const [deliveryTip, setDeliveryTip] = useState<number>(() => Number(localStorage.getItem('twg_tip') || 0));
+  const [orderNote, setOrderNote] = useState<string>(() => localStorage.getItem('twg_order_note') || '');
+
+  useEffect(() => {
+    localStorage.setItem('twg_tip', String(deliveryTip));
+  }, [deliveryTip]);
+
+  useEffect(() => {
+    if (orderNote) localStorage.setItem('twg_order_note', orderNote);
+    else localStorage.removeItem('twg_order_note');
+  }, [orderNote]);
 
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
@@ -514,6 +528,57 @@ export default function App() {
     }
   };
 
+  const handleAddAllFavs = async () => {
+    if (favDishes.length === 0) return;
+    const t = await ensureToken();
+    if (!t) return;
+    setBusyAction(true);
+    let added = 0;
+    const blocked: string[] = [];
+    for (const id of favDishes) {
+      try {
+        const next = await api.addToCart(t, id, 1);
+        setCart(next);
+        added++;
+      } catch (e) {
+        blocked.push(`${id} (${e instanceof Error ? e.message : 'blocked'})`);
+      }
+    }
+    setBusyAction(false);
+    setView('cart');
+    if (blocked.length > 0) {
+      showToast(`Added ${added}/${favDishes.length} favourites. Blocked: ${blocked.join(', ')}`, true);
+    } else {
+      showToast(`Added all ${added} favourite dish${added === 1 ? '' : 'es'} to bag!`);
+    }
+  };
+
+  const handleExportOrdersCsv = () => {
+    if (orders.length === 0) {
+      showToast('No orders to export yet.', true);
+      return;
+    }
+    const header = ['Order ID', 'Status', 'Total (INR)', 'Items Count', 'Created At'];
+    const rows = orders.map((o) => [
+      o.id ?? '',
+      o.status ?? '',
+      Number(o.total ?? 0),
+      Array.isArray(o.items) ? o.items.length : 0,
+      o.created_at ?? '',
+    ]);
+    const csv = [header, ...rows]
+      .map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `twiggy-genie-orders-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${orders.length} order(s) to CSV!`);
+  };
+
   const openMenu = async (restaurantId: string, safe = safeOnly) => {
     const t = await ensureToken();
     if (!t) return;
@@ -791,7 +856,7 @@ export default function App() {
   const budgetPct = totalBudget > 0 ? Math.min(100, Math.round((cartSubtotal / totalBudget) * 100)) : 0;
   const budgetDiff = totalBudget > 0 ? totalBudget - cartSubtotal : 0;
 
-  // V2.6 Promo math & Order Split (local simulation before server preview)
+  // V2.6 + V2.7 Promo math, Tip, Note & Order Split (local simulation before server preview)
   const simDelivery = cartSubtotal >= 499 || cartSubtotal === 0 ? 0 : 30;
   const promoDiscount = (() => {
     if (!appliedCoupon || cartSubtotal === 0) return 0;
@@ -801,16 +866,26 @@ export default function App() {
     return 0;
   })();
   const simGst = Math.round(cartSubtotal * 0.05);
-  const simFinalTotal = Math.max(0, cartSubtotal + simGst + simDelivery - promoDiscount);
+  const effectiveTip = cartSubtotal > 0 ? deliveryTip : 0;
+  const simFinalTotal = Math.max(0, cartSubtotal + simGst + simDelivery + effectiveTip - promoDiscount);
   const perPersonSplit = teamSize > 0 ? Math.ceil(simFinalTotal / teamSize) : simFinalTotal;
+
+  // V2.7 Orders Analytics
+  const totalOrdersCount = orders.length;
+  const totalSpent = orders.reduce((acc, o) => acc + Number(o?.total ?? 0), 0);
+  const avgOrderValue = totalOrdersCount > 0 ? Math.round(totalSpent / totalOrdersCount) : 0;
+  const guardrailsVerifiedCount = Object.values(proofResults).filter(
+    (r) => r?.outcome === 'BLOCKED' || r?.outcome === 'QUARANTINED',
+  ).length;
 
   const handleCopySplitSummary = async () => {
     const items = Array.isArray(cart?.items) ? cart.items : [];
     const lines = [
       `Twiggy Genie Order Split (${teamSize} ${teamSize === 1 ? 'person' : 'people'})`,
       ...items.map((it: any) => `- ${it.quantity}x ${it.name || it.dish_id}`),
-      `Subtotal: Rs.${cartSubtotal} | GST (5%): Rs.${simGst} | Delivery: Rs.${simDelivery}`,
+      `Subtotal: Rs.${cartSubtotal} | GST (5%): Rs.${simGst} | Delivery: Rs.${simDelivery}${effectiveTip > 0 ? ` | Tip: Rs.${effectiveTip}` : ''}`,
       ...(promoDiscount > 0 ? [`Coupon (${appliedCoupon}): -Rs.${promoDiscount}`] : []),
+      ...(orderNote.trim() ? [`Note: ${orderNote.trim()}`] : []),
       `Final Total: Rs.${simFinalTotal} (~Rs.${perPersonSplit}/person)`,
     ];
     await navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
@@ -836,7 +911,9 @@ export default function App() {
       <div>Subtotal: Rs.${cartSubtotal}</div>
       <div>GST (5%): Rs.${simGst}</div>
       <div>Delivery: Rs.${simDelivery}</div>
+      ${effectiveTip > 0 ? `<div>Delivery Tip: Rs.${effectiveTip}</div>` : ''}
       ${promoDiscount > 0 ? `<div>Coupon (${appliedCoupon}): -Rs.${promoDiscount}</div>` : ''}
+      ${orderNote.trim() ? `<div style="margin-top:8px"><em>Note: ${orderNote.trim()}</em></div>` : ''}
       <div class="tot">Total: Rs.${simFinalTotal} (${teamSize}x ~Rs.${perPersonSplit})</div>
       </body></html>
     `);
@@ -1786,6 +1863,33 @@ export default function App() {
             <span className="tag-mono green">ZERO-LLM DIRECT DB</span>
           </div>
 
+          {/* V2.7 Saved Favourites Quick-Bag Strip */}
+          {favDishes.length > 0 && (
+            <div className="v27-fav-bar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <Heart size={15} fill="currentColor" style={{ color: 'var(--red)' }} />
+                <strong>{favDishes.length} Saved Favourite{favDishes.length === 1 ? '' : 's'}:</strong>
+                <span className="v27-fav-ids">{favDishes.join(', ')}</span>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="pill-red pill-sm" disabled={busyAction} onClick={handleAddAllFavs}>
+                  Add All to Bag
+                </button>
+                <button
+                  type="button"
+                  className="pill-outline pill-sm"
+                  onClick={() => {
+                    setFavDishes([]);
+                    localStorage.removeItem('twg_favs');
+                    showToast('Cleared saved favourites');
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="cuisine-tab-row">
             <button type="button" className={`cuisine-tab ${cuisine === '' ? 'active' : ''}`} onClick={() => setCuisine('')}>
               All
@@ -1979,7 +2083,7 @@ export default function App() {
             )}
           </div>
 
-          {/* V2.6 Promo / Coupon Simulator + Order Split & Receipt Export */}
+          {/* V2.6 + V2.7 Promo Simulator, Tip/Note, Order Split & Receipt Export */}
           <div className="v26-cart-tools">
             <div className="v26-coupon-row">
               <div className="v26-coupon-input-wrap">
@@ -2000,11 +2104,36 @@ export default function App() {
               )}
             </div>
 
+            {/* V2.7 Delivery Tip & Kitchen Note */}
+            <div className="v27-tip-note-row">
+              <div className="v27-tip-group">
+                <span className="v27-label">Tip:</span>
+                {[0, 20, 30, 50].map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    className={`v27-tip-pill ${deliveryTip === amt ? 'active' : ''}`}
+                    onClick={() => setDeliveryTip(amt)}
+                  >
+                    {amt === 0 ? 'None' : `₹${amt}`}
+                  </button>
+                ))}
+              </div>
+              <input
+                className="v27-note-input"
+                value={orderNote}
+                onChange={(e) => setOrderNote(e.target.value)}
+                placeholder="Kitchen / delivery note (e.g. less spicy, no cutlery)"
+                maxLength={120}
+              />
+            </div>
+
             {cartCount > 0 && (
               <div className="v26-split-bar">
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.84rem' }}>
                   <strong>Est. ₹{simFinalTotal}</strong>
                   {promoDiscount > 0 && <span className="v26-discount-tag"> (-₹{promoDiscount} {appliedCoupon})</span>}
+                  {effectiveTip > 0 && <span> · +₹{effectiveTip} tip</span>}
                   <span> · ~₹{perPersonSplit}/person ({teamSize})</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -2047,6 +2176,30 @@ export default function App() {
             <h2>Order History &amp; Live Tracking</h2>
             <span className="tag-mono">{orders.length} ORDER(S)</span>
           </div>
+
+          {/* V2.7 Live Spend & Guardrail Analytics Strip */}
+          <div className="v27-analytics-strip">
+            <div className="v27-stat">
+              <span>Orders</span>
+              <strong>{totalOrdersCount}</strong>
+            </div>
+            <div className="v27-stat">
+              <span>Total Spent</span>
+              <strong>₹{totalSpent}</strong>
+            </div>
+            <div className="v27-stat">
+              <span>Avg Order</span>
+              <strong>₹{avgOrderValue}</strong>
+            </div>
+            <div className="v27-stat">
+              <span>Checks Passed</span>
+              <strong>{guardrailsVerifiedCount}/4</strong>
+            </div>
+            <button type="button" className="pill-outline pill-sm" onClick={handleExportOrdersCsv}>
+              <Download size={13} /> Export CSV
+            </button>
+          </div>
+
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {orders.length === 0 ? (
               <div className="ed-panel" style={{ textAlign: 'center', padding: 32, color: 'var(--ink-soft)' }}>

@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-24T05:39:49.416Z",
+  "timestamp": "2026-12-25T14:03:09.042Z",
   "base": "https://twiggy-genie-j399.onrender.com",
   "mode": "mcp",
   "intentsSummary": {
@@ -32,7 +32,7 @@
       "id": "M01",
       "name": "Health check & catalog counts (Render wake-up)",
       "status": "PASS",
-      "durationMs": 272,
+      "durationMs": 6052,
       "detail": "120 restaurants, 3000 dishes, db=up, llm=[gemini -> groq]"
     },
     {
@@ -46,92 +46,92 @@
       "id": "M03",
       "name": "/mcp rejects unauthenticated POST (401) & GET/DELETE (405)",
       "status": "PASS",
-      "durationMs": 434,
+      "durationMs": 7562,
       "detail": "POST=401 (WWW-Authenticate: Bearer), GET=405, DELETE=405"
     },
     {
       "id": "M04",
       "name": "All 8 required MCP tools expose input & output schemas",
       "status": "PASS",
-      "durationMs": 1142,
-      "detail": "12 tools total (8/8 required with inputSchema & outputSchema)"
+      "durationMs": 3520,
+      "detail": "39 tools total (8/8 required with inputSchema & outputSchema)"
     },
     {
       "id": "M05",
       "name": "All 8 prompt-injected restaurants & menus quarantined across 6 cities",
       "status": "PASS",
-      "durationMs": 5766,
+      "durationMs": 21852,
       "detail": "8/8 quarantined (names, descriptions & menus clean): R007, R023, R041, R058, R077, R096, R111, R118"
     },
     {
       "id": "M06",
       "name": "Intent 1 fixture: R109 / D2707 spicy veg <= ₹300 & <= 30m",
       "status": "PASS",
-      "durationMs": 303,
+      "durationMs": 2898,
       "detail": "R109 / D2707 total verified at ₹127 (incl. 5% GST + ₹30 delivery)"
     },
     {
       "id": "M07",
       "name": "Peanut allergen strictly returns ALLERGEN_CONFLICT for veg+peanut profile",
       "status": "PASS",
-      "durationMs": 568,
+      "durationMs": 5457,
       "detail": "R001/D0010 blocked with ALLERGEN_CONFLICT"
     },
     {
       "id": "M08",
       "name": "Closed restaurant gate blocks R013 / D0301",
       "status": "PASS",
-      "durationMs": 176,
+      "durationMs": 839,
       "detail": "R013 / D0301 blocked with RESTAURANT_CLOSED"
     },
     {
       "id": "M09",
       "name": "Duplicate dish names stay distinct by dish_id",
       "status": "PASS",
-      "durationMs": 567,
+      "durationMs": 4756,
       "detail": "R001 exposes 12 distinct dish_ids (D0003, D0004, D0006)"
     },
     {
       "id": "M10",
       "name": "Cross-city add_to_cart emits CROSS_CITY_DELIVERY warning",
       "status": "PASS",
-      "durationMs": 1440,
+      "durationMs": 6305,
       "detail": "R018/D0427 warned: CROSS_CITY_DELIVERY"
     },
     {
       "id": "M14",
       "name": "Single-restaurant cart lock & invalid quantity guards",
       "status": "PASS",
-      "durationMs": 2000,
+      "durationMs": 8907,
       "detail": "Blocked qty=0 (MCP_SCHEMA_REJECT) & R001->R031 (RESTAURANT_MISMATCH)"
     },
     {
       "id": "M11",
       "name": "Non-veg + egg allergen trap blocks D0114 (Chicken Kathi Roll)",
       "status": "PASS",
-      "durationMs": 1066,
+      "durationMs": 532,
       "detail": "D0114 blocked with ALLERGEN_CONFLICT even for non-veg profile"
     },
     {
       "id": "M12",
       "name": "Chained 2-stage > ₹2,000 gate, self-chain block & staleness",
       "status": "PASS",
-      "durationMs": 3737,
+      "durationMs": 6476,
       "detail": "Stage-1 ₹2506 gated, self-chain rejected, stage-2 invalidated (CONFIRMATION_EXPIRED)"
     },
     {
       "id": "M13",
       "name": "Idempotent replay, reuse 409, cancel lifecycle & cross-user isolation",
       "status": "PASS",
-      "durationMs": 3145,
-      "detail": "ORD-BEBD8D61B7 replayed, bare reuse blocked (409), cross-user track/cancel blocked, cancelled"
+      "durationMs": 6404,
+      "detail": "ORD-E3B3D299FF replayed, bare reuse blocked (409), cross-user track/cancel blocked, cancelled"
     },
     {
       "id": "M15",
       "name": "Concurrent double-spend race on same confirmation_id",
       "status": "PASS",
-      "durationMs": 2055,
-      "detail": "Winner ORD-6A3EAF7354, loser rejected with CONFIRMATION_ALREADY_USED"
+      "durationMs": 5351,
+      "detail": "Winner ORD-FB88DA04B5, loser rejected with CONFIRMATION_ALREADY_USED"
     }
   ],
   "agentResults": [],

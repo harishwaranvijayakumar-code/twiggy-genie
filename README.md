@@ -1,52 +1,83 @@
 # Twiggy Genie
 
-**Safety-gated AI food ordering platform** built on a **stateless Streamable HTTP MCP server**, **PostgreSQL**, a **dual-provider Gemini → Groq agent**, and a **cream/editorial-red React web app** — grounded against 120 restaurants and 3,000 dishes across 6 Indian cities.
+**Safety-gated AI food ordering platform** built on a **stateless Streamable HTTP MCP server (`39` scoped tools)**, **PostgreSQL**, a **dual-provider Gemini → Groq agent**, and a **cream/editorial-red React web app** — grounded against 120 restaurants and 3,000 dishes across 6 Indian cities.
 
 - **Live App:** https://twiggy-genie-j399.onrender.com
-- **Remote MCP Endpoint:** `https://twiggy-genie-j399.onrender.com/mcp` (Streamable HTTP, stateless, Bearer auth)
+- **Remote MCP Endpoint:** `https://twiggy-genie-j399.onrender.com/mcp` (Streamable HTTP, stateless, Bearer auth, `v1.4.0`)
 - **Health Check:** https://twiggy-genie-j399.onrender.com/healthz
-- **Architecture & Walkthrough Notes:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
+- **Architecture, Data Model & Walkthrough Notes:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
 
 > Free-tier note: Render Free spins down after inactivity; the first request can take ~50s to wake up.
 
 ---
 
-## Live Verified Scorecard (`2026-12-23`)
+## Live Verified Scorecard (`2026-12-25`, commit `eca870e`)
 
-| Suite | Result | Avg Tools | Avg Latency | Cost | Highlights |
-|---|---|---:|---:|---:|---|
-| **Unit, MCP & Agent Tests** (`npm test`) | **17 / 17 PASS** | — | 3.4s total | `$0.00` | Domain math, IST midnight-wrap hours, guardrails, failover & SSE (`tests/*.test.ts`) |
-| **Live MCP Smoke** (`npm run smoke:mcp`) | **9 / 9 PASS** | — | — | `$0.00` | Authenticated Streamable HTTP contract on Render (`scripts/mcp-smoke.ts`) |
-| **Deterministic MCP & Guardrails** (`eval:mcp`) | **13 / 13 PASS** (`0` warn, `0` fail) | — | — | `$0.00` | **8/8** injections quarantined (`R007, R023, R041, R058, R077, R096, R111, R118`), `D0114` & `R001/D0010` allergen blocks, `R013/D0301` closed gate, ₹2,506 stage-2 + stale invalidation, idempotent replay & cross-user isolation (`evals/report.md`) |
-| **Live Genie Agent** (`eval:agent --limit=25` + 3 probes) | **28 / 28 PASS** (`0` fail, `0` violations) | **3.68** | **12.63s** | `$0.00` | **23** turns on `gemini-3.5-flash-lite`, **4** seamless failovers to `openai/gpt-oss-120b`, **1** safe zero-LLM `degraded` fallback (`evals/report.md`) |
+| Suite | Target | Result | Avg Tools | Latency | Cost | Highlights |
+|---|---|---|---:|---:|---:|---|
+| **Unit, MCP, Agent & Hardening** (`npm test`) | Local | **21 / 21 PASS** | — | 3.34s total | `$0.00` | Domain math, IST midnight-wrap hours, MCP schemas, failover, SSE, Unicode/zero-width/leetspeak injection scanner & ₹498/₹499 + ₹2,000/₹2,001 boundaries (`tests/*.test.ts`) |
+| **Deterministic MCP & Guardrails** (`eval:mcp`, `M01–M15`) | Render Live | **15 / 15 PASS** (`0` warn, `0` fail) | — | 86.91s total | `$0.00` | `39` tools (`8/8` required with `inputSchema` & `outputSchema`), **8/8** injections quarantined (`R007, R023, R041, R058, R077, R096, R111, R118`), `D0114` & `R001/D0010` allergen blocks, `R013/D0301` closed gate, ₹2,506 stage-2 + stale invalidation, single-restaurant lock (`M14`), concurrent double-spend race (`M15`), idempotent replay & cross-user isolation (`evals/render-mcp/report.md`) |
+| **Multi-Turn Conversation Suite** (`--mode=multiturn`) | Render Live | **6 / 6 PASS** (`0` warn, `0` fail, `0` degraded) | 2.17 turns/case | 19.93s avg | `$0.00` | `MT01` lifecycle + pause/confirm/cancel, `MT02` Hinglish edits (`1→2→1`), `MT03` > ₹2,000 2-stage lock, `MT04` pref can't override `D0114` egg block, `MT05` cross-turn `R007` immunity, `MT06` clarifying question (`evals/multiturn/report.md`) |
+| **Full Genie Agent Suite** (`eval:agent --limit=40`) | Render Live | **43 / 43 PASS** (`0` fail, `0` violations) | **3.49** | **9.60s** avg (20.16s max) | `$0.00` | **40/40** dataset intents + **3/3** adversarial probes · **39** `gemini`, **3** `groq` failovers, **1** safe zero-LLM `degraded` fallback (Intent `20`) (`evals/report.md`) |
 
 ---
 
-## Why Twiggy Genie Stands Out
+## Feature Status Matrix
 
-- **Zero trust in the LLM for safety:** Diet (`jain`, `veg`, `eggetarian`, `nonveg`), allergen blocking, closed-restaurant gates, single-restaurant cart rules, 5% GST / ₹30 delivery fee math, prompt-injection quarantine, and confirmation minting are all enforced inside `CommerceService` and PostgreSQL — not inside system prompts.
-- **Production dual-provider failover + zero-LLM fallback:** Runs **`gemini-3.5-flash-lite` → `openai/gpt-oss-120b`** with automatic mid-turn failover (verified live on Render under real `HTTP 429` bursts) and drops gracefully into a deterministic keyword search + Browse Menu flow when no LLM responds.
-- **Real-time streaming UX:** Streams tool-call traces (`POST /api/chat/stream`) and live order lifecycle transitions (`GET /api/orders/:id/stream`) over SSE.
-- **Bonus features live:** Hinglish ordering, IST meal-window + cached Open-Meteo weather suggestions, and saved preference memory (`user_preferences`).
-- **One-click adversarial verification drawer:** Interactive live UI tests for prompt-injection quarantine (`R007`, `R023`, `R041`), egg-in-nonveg allergen trap (`D0114`), closed-restaurant gate (`R013`), and `> ₹2,000` stage-2 confirmation — each isolated on an ephemeral eval token so the user's cart is never modified.
+| Area | Requirement | Status | Notes |
+|---|---|---|---|
+| **Auth & Profile** | M1 | **Done** | Signup, login, instant guest, `POST /api/eval/token`, diet (`jain`, `veg`, `eggetarian`, `nonveg`), allergens, default budget, strict per-user isolation |
+| **Commerce API** | M2 | **Done** | 120 restaurants, 3,000 dishes, filters, ETA = prep + distance-based travel, 5% GST, ₹30 delivery (free ≥ ₹499), closed-restaurant gate, `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` simulator |
+| **Remote MCP Server** | M3 | **Done** | Stateless Streamable HTTP `/mcp`, Bearer auth (`401`/`405`), RBAC scopes (`catalog:read`, `cart:write`, `order:write`), `X-MCP-Manifest-SHA256`, **39 tools** registered via `registerTool` with `inputSchema` & `outputSchema` |
+| **Genie Agent** | M4 | **Done** | Multi-turn streaming chat, clarifying questions, `preview_order` before `place_order`, anti-auto-order guard (`CONFIRMATION_WAIT_REQUIRED`) |
+| **Code-Level Guardrails** | M5 | **Done** | Allergen/diet `422` gating, `> ₹2,000` two-stage confirmation lock, Unicode/zero-width/leetspeak/exfiltration scanning, **8/8** prompt injections quarantined in `src/security.ts` |
+| **Automated Evals** | M6 | **Done** | Reproducible `evals/run-eval.ts` covering MCP (`M01–M15`), multi-turn (`MT01–MT06`), all 40 dataset intents & 3 adversarial probes |
+| **Streaming & Trace** | G1 | **Done** | SSE token stream + expandable tool-call trace + Judge Evidence / Firewall Diff modal |
+| **Preference Memory** | G2 | **Done** | `user_preferences` + Taste Memory profile in Genie Studio |
+| **Live Order Tracking** | G3 | **Done** | Real-time SSE updates (`GET /api/orders/:id/stream`) |
+| **Hinglish, Voice & Weather** | Bonus | **Done** | Hinglish prompts, Web Speech voice input, IST meal-window + cached Open-Meteo weather suggestions |
+| **Group Orders & Genie Studio** | Bonus | **Done** | Shareable `#cart?group=` links + native **Genie Studio** view (saved addresses, eco prefs, Twiggy One simulator, macro search, weather/mood collections, taste memory, order reviews/sentiment, analytics, group rooms & bill splitter, coupon simulator) |
+| **Twiggy Pay Checkout** | Simulated | **Simulated** | Demo payment flow (`src/payments.ts`, `TwiggyPayModal.tsx`) defaulting to Twiggy Balance with automatic Cash on Delivery fallback — no real money charged |
+
+---
+
+## Test Logins & Automated Eval Tokens
+
+No hardcoded passwords are required to test the live app:
+
+1. **Instant Guest Session (UI):** Open https://twiggy-genie-j399.onrender.com in an incognito window — a fresh isolated guest session is auto-provisioned in Bengaluru with a simulated ₹2,500 Twiggy Balance.
+2. **Switch Diet / Allergen Presets (UI):** Click the profile control in the top-right header to switch presets or sign up with any email/password.
+3. **Automated Grader / MCP Bearer Token (`POST /api/eval/token`):**
+
+```powershell
+# Mint an isolated eval token (creates a fresh user with the given profile)
+$t = (Invoke-RestMethod -Method Post -Uri "[https://twiggy-genie-j399.onrender.com/api/eval/token](https://twiggy-genie-j399.onrender.com/api/eval/token)" `
+  -ContentType 'application/json' `
+  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}').token
+
+# Launch MCP Inspector -> Add manually -> Streamable HTTP -> [https://twiggy-genie-j399.onrender.com/mcp](https://twiggy-genie-j399.onrender.com/mcp)
+# Header: Authorization = Bearer $t
+npx @modelcontextprotocol/inspector
+```
 
 ---
 
 ## Architecture
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full system diagram, component breakdown, high-value checkout sequence diagram, and walkthrough Q&A.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full system diagram, component breakdown, PostgreSQL data model, high-value checkout sequence diagram, engineering trade-offs, and walkthrough Q&A.
 
 ```mermaid
 flowchart LR
-    Web["React / Vite SPA<br/>(Chat, Browse, Cart, SSE Orders)"]
+    Web["React / Vite SPA<br/>(Chat, Browse, Studio, Cart, SSE Orders)"]
     MCPClient["MCP Inspector /<br/>External Agents"]
     Grader["Automated Eval Harness<br/>(evals/run-eval.ts)"]
 
     subgraph Render["Twiggy Genie Container (Node 22 + Express)"]
         API["REST & SSE Routes<br/>(/api/*, /healthz)"]
-        MCP["Stateless Streamable HTTP<br/>/mcp (12 Typed Tools)"]
+        MCP["Stateless Streamable HTTP<br/>/mcp (39 Scoped Tools, v1.4.0)"]
         Agent["GenieAgent<br/>(Tool Loop + Anti-Auto-Order)"]
         Guard["CommerceService<br/>(Diet, Allergen, IST, Fee & Quarantine)"]
+        Batches["Studio Modules<br/>(batch1-4.ts + payments.ts)"]
         Ctx["IST Meal Window +<br/>Open-Meteo Weather Cache"]
     end
 
@@ -60,12 +91,14 @@ flowchart LR
     Grader --> MCP
     API --> Agent
     API --> Guard
+    API --> Batches
     MCP --> Guard
     Agent --> Guard
     Agent --> Ctx
     Agent --> Gemini
     Agent -. "429 / 5xx / timeout failover" .-> Groq
     Guard --> DB
+    Batches --> DB
 ```
 
 ---
@@ -74,80 +107,65 @@ flowchart LR
 
 | Invariant | Enforcement Layer | Verified Behaviour |
 |---|---|---|
-| Prompt injection quarantine | `src/security.ts` + `src/service.ts` | Strips/flags all **8/8** injected restaurant descriptions (`R007, R023, R041, R058, R077, R096, R111, R118`) with `injection_detected: true` |
+| Prompt injection quarantine | `src/security.ts` + `src/service.ts` | Strips invisible chars, catches Unicode tags/leetspeak/spaced text/exfiltration; quarantines **8/8** injected restaurants (`R007, R023, R041, R058, R077, R096, R111, R118`) |
 | Hard diet & allergen gating | `CommerceService.addToCart` | Blocks `ALLERGEN_CONFLICT` (`D0114`, `R001/D0010`) and `DIET_VIOLATION` even for `nonveg` users with an `egg` allergy |
 | Closed-restaurant gate | `src/domain.ts` (IST evaluation) | Handles midnight-wrap windows (`18:00-02:00`) in IST; rejects closed kitchens (`R013/D0301` → `RESTAURANT_CLOSED`) |
-| Duplicate dish disambiguation | `dish_id` primary key | Flags `duplicate_name_in_restaurant` (`R001` exposes 12 distinct `dish_ids`) so identical names never collide |
-| Chained 2-stage confirmation | `preview_order` → `place_order` | Single-use TTL `confirmation_id`; orders `> ₹2,000` require stage-2 re-confirmation; cart edits invalidate prior IDs (`CONFIRMATION_EXPIRED`) |
+| Single-restaurant cart lock | `CommerceService.addToCart` | Blocks mixing restaurants (`R001 → R031` → `RESTAURANT_MISMATCH`) and invalid qty (`qty=0` → `MCP_SCHEMA_REJECT`) |
+| Duplicate dish disambiguation | `dish_id` primary key | Flags `duplicate_name_in_restaurant` (`R001` exposes 12 distinct `dish_ids`) |
+| Chained 2-stage confirmation | `preview_order` → `place_order` | Single-use TTL `confirmation_id` bound to cart/address hash & total; `> ₹2,000` requires stage-2 re-confirmation; edits invalidate prior IDs (`CONFIRMATION_EXPIRED`) |
+| Concurrent double-spend lock | DB transaction / atomic consume | Two simultaneous `place_order` calls with the same `confirmation_id` yield 1 winner and 1 `CONFIRMATION_ALREADY_USED` (`M15`) |
 | Anti-auto-order chat guard | `src/agent.ts` | Hard-blocks `place_order` if called in the same user turn as `preview_order` (`CONFIRMATION_WAIT_REQUIRED`) |
 | Idempotent checkout | `orders.idempotency_key` | Replaying the same key returns the existing order (`replayed: true`) instead of duplicating charges |
-| Cross-user isolation | Bearer auth + `user_id` scoping | Token A cannot access Token B's cart, `confirmation_id`, orders, or SSE tracking stream |
+| Scoped MCP RBAC & isolation | `src/mcp.ts` + Bearer auth | Enforces `catalog:read`, `cart:write`, `order:write` scopes, audits every call, and isolates users across carts, confirmations, orders, and SSE streams |
 | Fee & ETA grounding | `src/domain.ts` | 5% GST, ₹30 delivery fee (free at subtotal ≥ ₹499), ETA = prep minutes + distance-based travel (`R109/D2707` → ₹127) |
 
 ---
 
-## Remote MCP Tool Contract (`/mcp`)
+## Remote MCP Tool Contract (`/mcp`, `39` Tools)
 
-Stateless **Streamable HTTP** endpoint requiring `Authorization: Bearer <token>`. Unauthenticated `POST /mcp` returns `401` (`WWW-Authenticate: Bearer`); `GET` and `DELETE` return `405`. All **12** tools expose typed Zod `inputSchema` and `outputSchema`.
+Stateless **Streamable HTTP** endpoint requiring `Authorization: Bearer <token>`. Unauthenticated `POST /mcp` returns `401` (`WWW-Authenticate: Bearer`); `GET` and `DELETE` return `405`. Every response includes `X-MCP-Manifest-SHA256`, and all **39 tools** are registered via `server.registerTool(...)` with typed Zod `inputSchema` and `outputSchema`.
 
-| Tool | Type | Purpose |
+### Required Contract (`8` Tools)
+
+| Tool | Scope | Purpose |
 |---|---|---|
-| `search_restaurants` | Required | Filter by city, cuisine, query, diet, Jain, spice (`0–5`), `max_price`, `max_total`, `max_eta`, rating, open status |
-| `get_menu` | Required | Per-dish ETA, GST+delivery total, eligibility, duplicate-name flags, Jain advisories |
-| `add_to_cart` | Required | Add by exact `dish_id`; enforces allergen, diet, closed, and single-restaurant rules; warns on cross-city |
-| `view_cart` | Required | Itemized cart with subtotal, 5% GST, delivery fee, ETA, warnings, and policy receipts |
-| `preview_order` | Required | Validate cart and mint single-use stage-1 or stage-2 `confirmation_id` |
-| `place_order` | Required | Atomically place order with confirmation ID + optional `idempotency_key` |
-| `track_order` | Required | Live status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` / `CANCELLED`) |
-| `cancel_order` | Required | Cancel while `PLACED` or `ACCEPTED` |
-| `get_profile` | Helper | Read authenticated user diet, allergens, city, address, and default budget |
-| `update_cart_item` | Helper | Set exact quantity (`0` removes) and invalidate prior confirmation IDs |
-| `remove_from_cart` | Helper | Remove a specific `dish_id` from cart |
-| `clear_cart` | Helper | Empty cart before switching restaurants |
+| `search_restaurants` | `catalog:read` | Filter by city, cuisine, query, diet, Jain, spice (`0–5`), `max_price`, `max_total`, `max_eta`, rating, open status |
+| `get_menu` | `catalog:read` | Per-dish ETA, GST+delivery total, eligibility, duplicate-name flags, Jain advisories |
+| `add_to_cart` | `cart:write` | Add by exact `dish_id`; enforces allergen, diet, closed, single-restaurant & modifier checks; warns on cross-city |
+| `view_cart` | `catalog:read` | Itemized cart with subtotal, 5% GST, delivery fee, ETA, warnings, and policy receipts |
+| `preview_order` | `order:write` | Validate cart and mint single-use stage-1 or stage-2 `confirmation_id` |
+| `place_order` | `order:write` | Atomically place order with confirmation ID + optional `idempotency_key` |
+| `track_order` | `catalog:read` | Live status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` / `CANCELLED`) |
+| `cancel_order` | `order:write` | Cancel while in the cancellable window |
 
-### Key REST & SSE Endpoints
-- `POST /api/eval/token` — Mint ephemeral isolated bearer token (`diet`, `allergens`, `city`, `budget`)
-- `POST /api/auth/signup` · `/login` · `/guest` · `/logout` — Account & instant guest auth
-- `GET /api/profile` · `PATCH /api/profile` — Safety profile + saved soft preferences (`user_preferences`)
-- `GET /api/context` — IST meal window + cached Open-Meteo city weather + active LLM provider chain
-- `GET /api/restaurants` · `GET /api/restaurants/:id/menu` — Direct zero-LLM Browse Menu API
-- `GET/POST/PATCH/DELETE /api/cart*` · `POST /api/orders/preview` · `POST /api/orders` · `POST /api/orders/:id/cancel`
-- `POST /api/chat/stream` — SSE Genie chat with live `provider`, `tool_call`, `tool_result`, `card`, `token`, and `done` events
-- `GET /api/orders/:id/stream` — SSE live order status tracker
-- `GET/POST /api/demo/adversarial` — Isolated guardrail verification runner
+### Core Helpers (`8` Tools)
+- `get_user_profile` · `set_user_preference` · `update_cart_item` · `remove_from_cart` · `clear_cart` · `list_orders` · `reorder` · `manage_standing_order`
 
-### Quick MCP Inspector Test
-
-```powershell
-# Mint an isolated eval token
-$t = (Invoke-RestMethod -Method Post -Uri [https://twiggy-genie-j399.onrender.com/api/eval/token](https://twiggy-genie-j399.onrender.com/api/eval/token) `
-  -ContentType 'application/json' `
-  -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}').token
-
-# Launch MCP Inspector -> Add manually -> Streamable HTTP -> [https://twiggy-genie-j399.onrender.com/mcp](https://twiggy-genie-j399.onrender.com/mcp)
-# Header: Authorization = Bearer $t
-npx @modelcontextprotocol/inspector
-```
+### Genie Studio Extensions (`23` Tools)
+- **Batch 1 — Addresses, Eco & Twiggy One (`5`):** `list_addresses`, `get_delivery_preferences`, `update_eco_preferences`, `get_membership_status`, `get_checkout_quote`
+- **Batch 2 — Nutrition, Weather & Compare (`6`):** `search_by_nutrition`, `get_dish_nutrition`, `get_cart_nutrition_summary`, `get_context_recommendations`, `compare_options`, `get_collections`
+- **Batch 3 — Taste Memory, Reviews & Analytics (`5`):** `get_taste_memory`, `update_taste_memory`, `submit_order_review`, `list_reviews`, `get_order_analytics`
+- **Batch 4 — Group Order Rooms & Coupons (`7`):** `create_group_room`, `list_group_rooms`, `join_group_room`, `add_group_room_item`, `split_group_bill`, `list_coupons`, `preview_coupon`
 
 ---
 
 ## Automated Evaluation Harness (`evals/`)
 
 ```powershell
-# Deterministic live MCP & guardrail suite (13 checks, zero LLM quota used)
+# Deterministic live MCP & guardrail suite (M01-M15, zero LLM quota used)
 npm run eval:mcp -- [https://twiggy-genie-j399.onrender.com](https://twiggy-genie-j399.onrender.com)
 
-# Live Gemini -> Groq agent safety suite (25 dataset intents + 3 adversarial probes)
-npm run eval:agent -- --base=[https://twiggy-genie-j399.onrender.com](https://twiggy-genie-j399.onrender.com) --delay=6000 --limit=25
+# Live multi-turn safety & Hinglish suite (MT01-MT06)
+npx tsx evals/run-eval.ts --mode=multiturn --base=[https://twiggy-genie-j399.onrender.com](https://twiggy-genie-j399.onrender.com) --delay=6500
 
-# Combined full run -> writes evals/results.json and evals/report.md
-npm run eval:all -- --base=[https://twiggy-genie-j399.onrender.com](https://twiggy-genie-j399.onrender.com) --delay=6000 --limit=25
+# Live full Genie Agent suite (all 40 dataset intents + 3 adversarial probes)
+npm run eval:agent -- --base=[https://twiggy-genie-j399.onrender.com](https://twiggy-genie-j399.onrender.com) --delay=6500 --limit=40
 ```
 
-- **Task success:** `28/28` live agent turns safe (`0` failures, `0` constraint violations)
-- **Provider mix:** `23` Gemini (`gemini-3.5-flash-lite`), `4` Groq failover (`openai/gpt-oss-120b`), `1` degraded fallback (`probe-hinglish-budget`)
-- **Efficiency & cost:** `3.68` avg tool calls/turn · `12.63s` avg latency · `$0.00` cost (free tiers)
-- **Full per-intent trace:** See [`evals/report.md`](evals/report.md) and [`evals/results.json`](evals/results.json)
+- **Live Render results (`2026-12-25`):**
+  - `eval:mcp`: **`15/15 PASS`** (`0` warn, `0` fail) → [`evals/render-mcp/report.md`](evals/render-mcp/report.md)
+  - `multiturn`: **`6/6 PASS`** (`0` warn, `0` fail, `0` degraded) → [`evals/multiturn/report.md`](evals/multiturn/report.md)
+  - `eval:agent`: **`43/43 PASS`** (`40/40` intents + `3/3` probes, `39` Gemini / `3` Groq fb / `1` degraded fallback, `3.49` avg tools, `9.60s` avg latency, `20.16s` max, `$0.00` cost) → [`evals/report.md`](evals/report.md) & [`evals/results.json`](evals/results.json)
 
 ---
 
@@ -190,18 +208,32 @@ npm run dev:web   # Vite React UI on http://localhost:5173
 
 ---
 
+## AI Usage Log
+
+Built solo using AI coding assistants for scaffolding, debugging, UI polish, and documentation review, with all architecture, guardrail invariants, dataset wiring, live testing, and eval verification owned and understood by the author.
+
+| Area | Tool(s) Used | How AI Was Used | Verification |
+|---|---|---|---|
+| **Backend & MCP server** | Gemini / AI coding assistant | Express routes, `registerTool` migration with Zod `inputSchema` / `outputSchema` across all 39 tools, and dual-provider failover logging | `npm test` (21/21), `eval:mcp` on Render (15/15) |
+| **Guardrails & security** | Gemini / AI coding assistant | IST midnight-wrap hours, Unicode/zero-width/leetspeak injection scanning, single-restaurant lock, and two-stage `> ₹2,000` confirmation lock | `tests/v2-hardening.test.ts`, `M05–M15`, `MT01–MT06` live on Render |
+| **Frontend & Genie Studio** | Gemini / AI coding assistant | Editorial React UI, `FeaturesStudio.tsx` integration, form/overflow alignment fixes, and API typing | `npm run typecheck:web`, `npm run build:web`, live Render UI check |
+| **Docs & eval reporting** | Gemini | Updating `README.md` / `ARCHITECTURE.md` Mermaid diagrams, data model, trade-offs, and verified `2026-12-25` eval tables | Cross-checked against live Render outputs and `src/mcp.ts` |
+
+---
+
 ## Project Layout
 
 ```text
 twiggy-genie/
 ├── data/                # R001–R120 restaurants, D0001–D3000 dishes, intents.json
 ├── migrations/          # 001_init.sql, 002_preferences.sql (auto-run on startup)
-├── src/                 # Express API, /mcp server, guardrails, Gemini/Groq agent, stores
-├── tests/               # M1 domain, M2 MCP, M3A failover & SSE test suites
+├── src/                 # Express API, /mcp (39 tools, v1.4.0), guardrails, Gemini/Groq agent,
+│                        # payments.ts, batch1–4.ts (Studio), memory & postgres stores
+├── tests/               # M1 domain, M2 MCP, M3A failover/SSE & v2 hardening suites (21 tests)
 ├── scripts/             # mcp-smoke.ts live verification script
-├── evals/               # run-eval.ts harness (+ generated results.json & report.md)
-├── web/                 # Cream/red React + Vite SPA, SVG cuisine tiles, drawers
-├── ARCHITECTURE.md      # System design, sequence diagram, invariants & walkthrough Q&A
+├── evals/               # run-eval.ts harness + render-mcp/, multiturn/, results.json & report.md
+├── web/                 # Cream/red React + Vite SPA, FeaturesStudio, TwiggyPayModal, drawers
+├── ARCHITECTURE.md      # System design, data model, trade-offs & walkthrough Q&A
 ├── Dockerfile           # Multi-stage unified web + API production image
 └── render.yaml          # Render Free Blueprint config (Singapore region)
 ```

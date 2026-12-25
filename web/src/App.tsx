@@ -62,6 +62,7 @@ import {
 import { MarkdownText } from './components/MarkdownText';
 import { AccountDrawer, AdversarialDrawer } from './components/Drawers';
 import { JudgeEvidenceModal } from './components/JudgeEvidenceModal';
+import { TwiggyPayModal } from './components/TwiggyPayModal';
 import {
   DishCompareDrawer,
   ExplainableBreakdown,
@@ -244,6 +245,13 @@ export default function App() {
   const [diffOpen, setDiffOpen] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
   const [simulateOutage, setSimulateOutage] = useState(false);
+
+  // Twiggy Pay Demo Checkout Modal
+  const [payModal, setPayModal] = useState<{ open: boolean; confirmationId: string; amount: number }>({
+    open: false,
+    confirmationId: '',
+    amount: 0,
+  });
 
   // Drawers & feedback
   const [advOpen, setAdvOpen] = useState(false);
@@ -764,11 +772,11 @@ export default function App() {
     }
   };
 
-  const handlePlaceOrder = async (confirmationId: string) => {
+  const handlePlaceOrder = async (confirmationId: string, paymentIntentId?: string) => {
     if (!token) return;
     setBusyAction(true);
     try {
-      const ord = await api.placeOrder(token, confirmationId, makeIdempotencyKey());
+      const ord = await api.placeOrder(token, confirmationId, makeIdempotencyKey(), paymentIntentId);
       setOrders((prev) => [ord, ...prev.filter((o) => o.id !== ord.id)]);
       setCart(await api.getCart(token));
       setStandalonePreview(null);
@@ -788,7 +796,8 @@ export default function App() {
     try {
       const ord = await api.cancelOrder(token, orderId);
       setOrders((prev) => prev.map((o) => (o.id === ord.id ? ord : o)));
-      showToast(`Order ${orderId} cancelled`);
+      const refundMsg = ord?.refund?.refund_id ? ` · Refund ${ord.refund.refund_id}` : '';
+      showToast(`Order ${orderId} cancelled${refundMsg}`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Cannot cancel', true);
     } finally {
@@ -1168,6 +1177,7 @@ export default function App() {
         setEvidenceOpen(false);
         setDiffOpen(false);
         setCompareOpen(false);
+        setPayModal((p) => ({ ...p, open: false }));
         return;
       }
       if (e.key === '?' && !typing) {
@@ -1444,7 +1454,13 @@ export default function App() {
                         preview={c.data}
                         busy={busyAction}
                         onReconfirmHighValue={(id) => handlePreview(true, id)}
-                        onPlaceOrder={handlePlaceOrder}
+                        onPlaceOrder={(id) =>
+                          setPayModal({
+                            open: true,
+                            confirmationId: id,
+                            amount: Number(c.data?.total ?? cartSubtotal),
+                          })
+                        }
                       />
                     );
                   }
@@ -2210,7 +2226,18 @@ export default function App() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <CartEditorialCard cart={cart} busy={busyAction} onUpdateQty={handleUpdateQty} onRemove={(id) => handleUpdateQty(id, 0)} onClear={handleClearCart} onPreview={() => handlePreview()} />
             {standalonePreview && (
-              <PreviewEditorialCard preview={standalonePreview} busy={busyAction} onReconfirmHighValue={(id) => handlePreview(true, id)} onPlaceOrder={handlePlaceOrder} />
+              <PreviewEditorialCard
+                preview={standalonePreview}
+                busy={busyAction}
+                onReconfirmHighValue={(id) => handlePreview(true, id)}
+                onPlaceOrder={(id) =>
+                  setPayModal({
+                    open: true,
+                    confirmationId: id,
+                    amount: Number(standalonePreview?.total ?? cartSubtotal),
+                  })
+                }
+              />
             )}
           </div>
         </main>
@@ -2477,6 +2504,19 @@ export default function App() {
         markdownReport={evidenceSnap.markdown}
         jsonReport={evidenceSnap.json}
         onCopied={(msg) => showToast(msg)}
+      />
+
+      <TwiggyPayModal
+        open={payModal.open}
+        token={token ?? ''}
+        confirmationId={payModal.confirmationId}
+        amount={payModal.amount}
+        onClose={() => setPayModal((p) => ({ ...p, open: false }))}
+        onPaid={(confId, paymentIntent) => {
+          setPayModal((p) => ({ ...p, open: false }));
+          showToast(`Paid via ${paymentIntent.method?.toUpperCase()} (${paymentIntent.reference})`);
+          handlePlaceOrder(confId, paymentIntent.id);
+        }}
       />
 
       {toast && (

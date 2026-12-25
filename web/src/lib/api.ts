@@ -284,13 +284,35 @@ export const api = {
   previewOrder: (token: string, body: { confirm_high_value?: boolean; previous_confirmation_id?: string } = {}) =>
     requestJson<any>('/api/orders/preview', { method: 'POST', body: JSON.stringify(body) }, token),
 
-  placeOrder: (token: string, confirmation_id: string, idempotency_key: string) =>
+  createPaymentIntent: (token: string, confirmation_id: string, amount: number) =>
+    requestJson<any>(
+      '/api/payments/intents',
+      { method: 'POST', body: JSON.stringify({ confirmation_id, amount }) },
+      token,
+    ),
+
+  confirmPayment: (
+    token: string,
+    intentId: string,
+    body: { method: 'upi' | 'card' | 'wallet' | 'cod'; upi_id?: string; otp?: string; card_last4?: string },
+  ) =>
+    requestJson<any>(
+      `/api/payments/${encodeURIComponent(intentId)}/confirm`,
+      { method: 'POST', body: JSON.stringify(body) },
+      token,
+    ),
+
+  placeOrder: (token: string, confirmation_id: string, idempotency_key: string, payment_intent_id?: string) =>
     requestJson<any>(
       '/api/orders',
       {
         method: 'POST',
         headers: { 'Idempotency-Key': idempotency_key },
-        body: JSON.stringify({ confirmation_id, idempotency_key }),
+        body: JSON.stringify({
+          confirmation_id,
+          idempotency_key,
+          ...(payment_intent_id ? { payment_intent_id } : {}),
+        }),
       },
       token,
     ),

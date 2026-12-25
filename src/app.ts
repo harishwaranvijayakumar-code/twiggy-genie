@@ -8,6 +8,7 @@ import type { GenieAgent } from './agent.js';
 import { getCityContext } from './context.js';
 import { MAX_QTY_PER_ITEM } from './domain.js';
 import { handleMcpMethodNotAllowed, handleMcpPost } from './mcp.js';
+import { demoPayments } from './payments.js';
 import { createRateLimiter } from './security.js';
 import type { CommerceService } from './service.js';
 import { AppError, type User } from './types.js';
@@ -105,9 +106,22 @@ const PreviewSchema = z.object({
   previous_confirmation_id: z.string().optional(),
 });
 
+const CreatePaymentIntentSchema = z.object({
+  confirmation_id: z.string().min(1),
+  amount: z.number().positive().max(200_000),
+});
+
+const ConfirmPaymentSchema = z.object({
+  method: z.enum(['upi', 'card', 'wallet', 'cod']),
+  upi_id: z.string().max(80).optional(),
+  otp: z.string().max(10).optional(),
+  card_last4: z.string().max(4).optional(),
+});
+
 const PlaceOrderSchema = z.object({
   confirmation_id: z.string().min(1),
   idempotency_key: z.string().max(120).optional(),
+  payment_intent_id: z.string().max(120).optional(),
 });
 
 const ChatStreamSchema = z.object({
@@ -175,7 +189,6 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       const user = await service.authenticateToken(token);
       req.user = user;
       req.bearerToken = token;
-      // Full-access default for existing session tokens; scoped MCP tokens override this.
       req.tokenScopes = (user as User & { scopes?: McpScope[] }).scopes ?? [
         'catalog:read',
         'cart:write',
@@ -354,12 +367,45 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.json(await service.previewOrder(req.user!, body));
   });
 
+  // --- Twiggy Pay Demo Payment Infrastructure (zero real money) ---
+  app.post('/api/payments/intents', requireAuth, async (req, res) => {
+    const body = CreatePaymentIntentSchema.parse(req.body);
+    const intent = demoPayments.createIntent(req.user!.id, body.confirmation_id, body.amount);
+    res.status(201).json(intent);
+  });
+
+  app.get('/api/payments/:id', requireAuth, async (req, res) => {
+    res.json(demoPayments.getIntent(req.user!.id, String(req.params.id)));
+  });
+
+  app.post('/api/payments/:id/confirm', requireAuth, async (req, res) => {
+    const body = ConfirmPaymentSchema.parse(req.body);
+    const intent = demoPayments.confirmIntent(req.user!.id, String(req.params.id), body);
+    if (intent.status === 'FAILED') {
+      return res.status(402).json({
+        error: {
+          code: 'PAYMENT_FAILED',
+          message: intent.failure_reason ?? 'Payment declined by demo gateway.',
+          details: { intent },
+        },
+      });
+    }
+    res.json(intent);
+  });
+
   app.post('/api/orders', requireAuth, async (req, res) => {
     const body = PlaceOrderSchema.parse(req.body);
     const headerKey = req.headers['idempotency-key'];
     const idemKey =
       (typeof headerKey === 'string' && headerKey.trim()) || body.idempotency_key || undefined;
     const order = await service.placeOrder(req.user!, body.confirmation_id, idemKey);
+    if (body.payment_intent_id) {
+      try {
+        demoPayments.attachOrder(req.user!.id, body.payment_intent_id, order.id);
+      } catch {
+        // non-fatal if intent missing
+      }
+    }
     res.status(order.replayed ? 200 : 201).json(order);
   });
 
@@ -461,7 +507,9 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
-    res.json(await service.cancelOrder(req.user!, String(req.params.id)));
+    const cancelled = await service.cancelOrder(req.user!, String(req.params.id));
+    const refund = demoPayments.refundByOrderId(req.user!.id, String(req.params.id));
+    res.json({ ...cancelled, ...(refund ? { refund } : {}) });
   });
 
   // --- M3A: Streaming Genie Agent Chat ---

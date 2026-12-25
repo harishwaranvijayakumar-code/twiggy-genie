@@ -90,6 +90,13 @@ const TipConfigSchema = z.discriminatedUnion('mode', [
 ]);
 const SplitModeEnum = z.enum(['EVEN', 'ITEMIZED', 'CUSTOM_PERCENT']);
 
+// Object-rooted passthrough output schema so tools/list advertises a valid JSON Schema
+// object (`type: "object", additionalProperties: true`) while allowing dynamic service payloads.
+const AnyObjectOutputSchema = z
+  .object({})
+  .passthrough()
+  .describe('Structured JSON object returned by the Twiggy Genie service.');
+
 function okResult(payload: Record<string, unknown>) {
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
@@ -107,7 +114,7 @@ function errorResult(err: unknown) {
       },
     };
     return {
-      isError: true,
+      isError: true as const,
       content: [{ type: 'text' as const, text: JSON.stringify(body, null, 2) }],
       structuredContent: body,
     };
@@ -115,7 +122,7 @@ function errorResult(err: unknown) {
   const message = err instanceof Error ? err.message : 'Unexpected tool error.';
   const body = { error: { code: 'INTERNAL_ERROR', message } };
   return {
-    isError: true,
+    isError: true as const,
     content: [{ type: 'text' as const, text: JSON.stringify(body, null, 2) }],
     structuredContent: body,
   };
@@ -183,10 +190,13 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
     version: '1.4.0',
   });
 
-  server.tool(
+  server.registerTool(
     'get_user_profile',
-    'Get authenticated user diet, allergens, city, address, wallet, and saved taste preferences.',
-    {},
+    {
+      description: 'Get authenticated user diet, allergens, city, address, wallet, and saved taste preferences.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('get_user_profile', 'catalog:read', async () => {
         const prefs = await service.getPreferences(user);
@@ -195,12 +205,15 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       }),
   );
 
-  server.tool(
+  server.registerTool(
     'set_user_preference',
-    'Save a non-safety taste preference key/value for the user.',
     {
-      key: z.string().min(1).max(40),
-      value: z.string().min(1).max(120),
+      description: 'Save a non-safety taste preference key/value for the user.',
+      inputSchema: {
+        key: z.string().min(1).max(40),
+        value: z.string().min(1).max(120),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ key, value }) =>
       runWithScope('set_user_preference', 'cart:write', async () =>
@@ -208,24 +221,27 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'search_restaurants',
-    'Search restaurants filtered by city, cuisine, diet, Jain flag, spice, price, ETA, rating, and open status.',
     {
-      city: z.string().optional(),
-      cuisine: z.string().optional(),
-      query: z.string().optional(),
-      diet: DietEnum.optional(),
-      jain: z.boolean().optional(),
-      max_price: z.number().int().positive().optional(),
-      max_total: z.number().int().positive().optional(),
-      max_eta: z.number().int().positive().optional(),
-      min_spice: z.number().int().min(0).max(5).optional(),
-      max_spice: z.number().int().min(0).max(5).optional(),
-      min_rating: z.number().min(0).max(5).optional(),
-      only_open: z.boolean().optional(),
-      sort: z.enum(['rating', 'eta', 'price']).optional(),
-      limit: z.number().int().min(1).max(50).optional(),
+      description: 'Search restaurants filtered by city, cuisine, diet, Jain flag, spice, price, ETA, rating, and open status.',
+      inputSchema: {
+        city: z.string().optional(),
+        cuisine: z.string().optional(),
+        query: z.string().optional(),
+        diet: DietEnum.optional(),
+        jain: z.boolean().optional(),
+        max_price: z.number().int().positive().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+        min_spice: z.number().int().min(0).max(5).optional(),
+        max_spice: z.number().int().min(0).max(5).optional(),
+        min_rating: z.number().min(0).max(5).optional(),
+        only_open: z.boolean().optional(),
+        sort: z.enum(['rating', 'eta', 'price']).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('search_restaurants', 'catalog:read', async () =>
@@ -233,17 +249,20 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_menu',
-    'Get sanitized menu dishes for a restaurant ID (e.g. R001) with eligibility and allergen conflict flags.',
     {
-      restaurant_id: z.string().regex(/^R\d{3}$/),
-      safe_only: z.boolean().optional(),
-      min_spice: z.number().int().min(0).max(5).optional(),
-      max_spice: z.number().int().min(0).max(5).optional(),
-      max_price: z.number().int().positive().optional(),
-      max_total: z.number().int().positive().optional(),
-      max_eta: z.number().int().positive().optional(),
+      description: 'Get sanitized menu dishes for a restaurant ID (e.g. R001) with eligibility and allergen conflict flags.',
+      inputSchema: {
+        restaurant_id: z.string().regex(/^R\d{3}$/),
+        safe_only: z.boolean().optional(),
+        min_spice: z.number().int().min(0).max(5).optional(),
+        max_spice: z.number().int().min(0).max(5).optional(),
+        max_price: z.number().int().positive().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ restaurant_id, ...opts }) =>
       runWithScope('get_menu', 'catalog:read', async () =>
@@ -251,15 +270,18 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'add_to_cart',
-    'Add a dish (e.g. D0001) to the cart after strict diet, allergen, open-hours, and modifier safety checks.',
     {
-      dish_id: z.string().regex(/^D\d{4}$/),
-      quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1),
-      spice_override: z.number().int().min(0).max(5).optional(),
-      modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
-      notes: z.string().trim().max(200).optional(),
+      description: 'Add a dish (e.g. D0001) to the cart after strict diet, allergen, open-hours, and modifier safety checks.',
+      inputSchema: {
+        dish_id: z.string().regex(/^D\d{4}$/),
+        quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1),
+        spice_override: z.number().int().min(0).max(5).optional(),
+        modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+        notes: z.string().trim().max(200).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
       runWithScope('add_to_cart', 'cart:write', async () =>
@@ -271,15 +293,18 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'update_cart_item',
-    'Update quantity (0 removes) or customizations for a dish already in the cart.',
     {
-      dish_id: z.string().regex(/^D\d{4}$/),
-      quantity: z.number().int().min(0).max(MAX_QTY_PER_ITEM),
-      spice_override: z.number().int().min(0).max(5).optional(),
-      modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
-      notes: z.string().trim().max(200).optional(),
+      description: 'Update quantity (0 removes) or customizations for a dish already in the cart.',
+      inputSchema: {
+        dish_id: z.string().regex(/^D\d{4}$/),
+        quantity: z.number().int().min(0).max(MAX_QTY_PER_ITEM),
+        spice_override: z.number().int().min(0).max(5).optional(),
+        modifiers: z.array(z.string().trim().min(1).max(40)).max(6).optional(),
+        notes: z.string().trim().max(200).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
       runWithScope('update_cart_item', 'cart:write', async () =>
@@ -291,38 +316,50 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'remove_from_cart',
-    'Remove a dish from the active cart.',
-    { dish_id: z.string().regex(/^D\d{4}$/) },
+    {
+      description: 'Remove a dish from the active cart.',
+      inputSchema: { dish_id: z.string().regex(/^D\d{4}$/) },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ dish_id }) =>
       runWithScope('remove_from_cart', 'cart:write', async () =>
         service.removeCartItem(user, dish_id),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'clear_cart',
-    'Clear all items from the active cart.',
-    {},
+    {
+      description: 'Clear all items from the active cart.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('clear_cart', 'cart:write', async () => service.clearCart(user)),
   );
 
-  server.tool(
+  server.registerTool(
     'view_cart',
-    'Inspect active cart contents, GST, delivery fee, ETA, and safety policy receipts.',
-    {},
+    {
+      description: 'Inspect active cart contents, GST, delivery fee, ETA, and safety policy receipts.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('view_cart', 'catalog:read', async () => service.viewCart(user)),
   );
 
-  server.tool(
+  server.registerTool(
     'preview_order',
-    'Preview the active cart and mint a confirmation_id bound to cart hash, address hash, and total.',
     {
-      confirm_high_value: z.boolean().optional(),
-      previous_confirmation_id: z.string().optional(),
+      description: 'Preview the active cart and mint a confirmation_id bound to cart hash, address hash, and total.',
+      inputSchema: {
+        confirm_high_value: z.boolean().optional(),
+        previous_confirmation_id: z.string().optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('preview_order', 'order:write', async () =>
@@ -330,12 +367,15 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'place_order',
-    'Atomically place an order with a valid confirmation_id and optional idempotency_key.',
     {
-      confirmation_id: z.string().min(1),
-      idempotency_key: z.string().max(120).optional(),
+      description: 'Atomically place an order with a valid confirmation_id and optional idempotency_key.',
+      inputSchema: {
+        confirmation_id: z.string().min(1),
+        idempotency_key: z.string().max(120).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ confirmation_id, idempotency_key }) =>
       runWithScope('place_order', 'order:write', async () =>
@@ -343,43 +383,55 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'list_orders',
-    'List orders for the authenticated user.',
-    {},
+    {
+      description: 'List orders for the authenticated user.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('list_orders', 'catalog:read', async () => ({
         orders: await service.listOrders(user),
       })),
   );
 
-  server.tool(
+  server.registerTool(
     'track_order',
-    'Track live status progression for an order ID.',
-    { order_id: z.string().min(1) },
+    {
+      description: 'Track live status progression for an order ID.',
+      inputSchema: { order_id: z.string().min(1) },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ order_id }) =>
       runWithScope('track_order', 'catalog:read', async () =>
         service.trackOrder(user, order_id),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'cancel_order',
-    'Cancel an order if it is still within the cancellable window.',
-    { order_id: z.string().min(1) },
+    {
+      description: 'Cancel an order if it is still within the cancellable window.',
+      inputSchema: { order_id: z.string().min(1) },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ order_id }) =>
       runWithScope('cancel_order', 'order:write', async () =>
         service.cancelOrder(user, order_id),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'reorder',
-    'Load items from a past order back into the cart, re-validating diet, allergens, and availability.',
     {
-      order_id: z.string().min(1),
-      replace_cart: z.boolean().default(true),
-      skip_unavailable: z.boolean().default(true),
+      description: 'Load items from a past order back into the cart, re-validating diet, allergens, and availability.',
+      inputSchema: {
+        order_id: z.string().min(1),
+        replace_cart: z.boolean().default(true),
+        skip_unavailable: z.boolean().default(true),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ order_id, replace_cart, skip_unavailable }) =>
       runWithScope('reorder', 'cart:write', async () =>
@@ -387,68 +439,81 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'manage_standing_order',
-    'Manage dry-run-only standing meal schedules (list, create, delete, dry_run).',
     {
-      action: z.enum(['list', 'create', 'delete', 'dry_run']),
-      schedule_id: z.string().optional(),
-      label: z.string().min(2).max(80).optional(),
-      day_of_week: z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN', 'DAILY']).optional(),
-      time_ist: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
-      cuisine: z.string().max(40).optional(),
-      max_total: z.number().int().min(50).max(5000).optional(),
-      min_rating: z.number().min(0).max(5).optional(),
-      max_eta: z.number().int().min(10).max(120).optional(),
+      description: 'Manage dry-run-only standing meal schedules (list, create, delete, dry_run).',
+      inputSchema: {
+        action: z.enum(['list', 'create', 'delete', 'dry_run']),
+        schedule_id: z.string().optional(),
+        label: z.string().min(2).max(80).optional(),
+        day_of_week: z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN', 'DAILY']).optional(),
+        time_ist: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+        cuisine: z.string().max(40).optional(),
+        max_total: z.number().int().min(50).max(5000).optional(),
+        min_rating: z.number().min(0).max(5).optional(),
+        max_eta: z.number().int().min(10).max(120).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
-      runWithScope('manage_standing_order', args.action === 'list' || args.action === 'dry_run' ? 'catalog:read' : 'cart:write', async () => {
-        if (args.action === 'list') {
-          return { schedules: await service.listStandingOrders(user) };
-        }
-        if (args.action === 'delete') {
-          if (!args.schedule_id) {
-            throw new AppError({ status: 400, code: 'SCHEDULE_ID_REQUIRED', message: 'schedule_id is required.' });
+      runWithScope(
+        'manage_standing_order',
+        args.action === 'list' || args.action === 'dry_run' ? 'catalog:read' : 'cart:write',
+        async () => {
+          if (args.action === 'list') {
+            return { schedules: await service.listStandingOrders(user) };
           }
-          return service.deleteStandingOrder(user, args.schedule_id);
-        }
-        if (args.action === 'dry_run') {
-          if (!args.schedule_id) {
-            throw new AppError({ status: 400, code: 'SCHEDULE_ID_REQUIRED', message: 'schedule_id is required.' });
+          if (args.action === 'delete') {
+            if (!args.schedule_id) {
+              throw new AppError({ status: 400, code: 'SCHEDULE_ID_REQUIRED', message: 'schedule_id is required.' });
+            }
+            return service.deleteStandingOrder(user, args.schedule_id);
           }
-          return service.dryRunStandingOrder(user, args.schedule_id);
-        }
-        if (!args.label || !args.time_ist) {
-          throw new AppError({ status: 400, code: 'VALIDATION_ERROR', message: 'label and time_ist are required to create a schedule.' });
-        }
-        const created = await service.createStandingOrder(user, {
-          label: args.label,
-          day_of_week: args.day_of_week ?? 'FRI',
-          time_ist: args.time_ist,
-          cuisine: args.cuisine,
-          max_total: args.max_total ?? 400,
-          min_rating: args.min_rating,
-          max_eta: args.max_eta,
-        });
-        return { schedule: created };
-      }),
+          if (args.action === 'dry_run') {
+            if (!args.schedule_id) {
+              throw new AppError({ status: 400, code: 'SCHEDULE_ID_REQUIRED', message: 'schedule_id is required.' });
+            }
+            return service.dryRunStandingOrder(user, args.schedule_id);
+          }
+          if (!args.label || !args.time_ist) {
+            throw new AppError({ status: 400, code: 'VALIDATION_ERROR', message: 'label and time_ist are required to create a schedule.' });
+          }
+          const created = await service.createStandingOrder(user, {
+            label: args.label,
+            day_of_week: args.day_of_week ?? 'FRI',
+            time_ist: args.time_ist,
+            cuisine: args.cuisine,
+            max_total: args.max_total ?? 400,
+            min_rating: args.min_rating,
+            max_eta: args.max_eta,
+          });
+          return { schedule: created };
+        },
+      ),
   );
 
   // --- Batch 1 Tools ---
-  server.tool(
+  server.registerTool(
     'list_addresses',
-    'List saved delivery addresses with optional ETA preview for a restaurant.',
-    { restaurant_id: z.string().regex(/^R\d{3}$/).optional() },
+    {
+      description: 'List saved delivery addresses with optional ETA preview for a restaurant.',
+      inputSchema: { restaurant_id: z.string().regex(/^R\d{3}$/).optional() },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ restaurant_id }) =>
       runWithScope('list_addresses', 'catalog:read', async () =>
         service.batch1.listAddresses(user, restaurant_id),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_delivery_preferences',
-    'Get eco cutlery opt-out, drop-off preset, note, and tip settings for an address ("active" or ADR-*).',
-    { address_id: z.string().trim().min(1).max(40).default('active') },
+    {
+      description: 'Get eco cutlery opt-out, drop-off preset, note, and tip settings for an address ("active" or ADR-*).',
+      inputSchema: { address_id: z.string().trim().min(1).max(40).default('active') },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ address_id }) =>
       runWithScope('get_delivery_preferences', 'catalog:read', async () => ({
         address_id,
@@ -456,15 +521,18 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       })),
   );
 
-  server.tool(
+  server.registerTool(
     'update_eco_preferences',
-    'Update cutlery opt-out, drop-off preset, note, and tip settings for an address.',
     {
-      address_id: z.string().trim().min(1).max(40).default('active'),
-      cutlery_opt_out: z.boolean().optional(),
-      drop_off_preset: DropOffPresetEnum.optional(),
-      drop_off_note: z.string().trim().max(140).nullable().optional(),
-      tip: TipConfigSchema.optional(),
+      description: 'Update cutlery opt-out, drop-off preset, note, and tip settings for an address.',
+      inputSchema: {
+        address_id: z.string().trim().min(1).max(40).default('active'),
+        cutlery_opt_out: z.boolean().optional(),
+        drop_off_preset: DropOffPresetEnum.optional(),
+        drop_off_note: z.string().trim().max(140).nullable().optional(),
+        tip: TipConfigSchema.optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ address_id, ...patch }) =>
       runWithScope('update_eco_preferences', 'cart:write', async () =>
@@ -472,23 +540,29 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_membership_status',
-    'Get Twiggy One membership simulator plan, perks, coin balance, and monthly savings summary.',
-    {},
+    {
+      description: 'Get Twiggy One membership simulator plan, perks, coin balance, and monthly savings summary.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('get_membership_status', 'catalog:read', async () =>
         service.batch1.getMembershipStatus(user),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_checkout_quote',
-    'Simulate checkout quote with Twiggy One delivery/surge waivers, platform fee, tip, and cashback coins.',
     {
-      surge_fee: z.number().finite().min(0).max(200).optional(),
-      include_platform_fee: z.boolean().optional(),
-      address_id: z.string().trim().min(1).max(40).optional(),
+      description: 'Simulate checkout quote with Twiggy One delivery/surge waivers, platform fee, tip, and cashback coins.',
+      inputSchema: {
+        surge_fee: z.number().finite().min(0).max(200).optional(),
+        include_platform_fee: z.boolean().optional(),
+        address_id: z.string().trim().min(1).max(40).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('get_checkout_quote', 'catalog:read', async () =>
@@ -497,32 +571,35 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
   );
 
   // --- Batch 2 Tools ---
-  server.tool(
+  server.registerTool(
     'search_by_nutrition',
-    'Search safe open-restaurant dishes filtered by estimated macros (calories, protein, carbs, fat, fiber, sodium, sugar) and nutrition tags.',
     {
-      city: z.string().optional(),
-      cuisine: z.string().optional(),
-      query: z.string().optional(),
-      diet: DietEnum.optional(),
-      jain_only: z.boolean().optional(),
-      min_protein_g: z.number().finite().min(0).max(150).optional(),
-      max_calories: z.number().finite().min(20).max(3000).optional(),
-      max_carbs_g: z.number().finite().min(0).max(300).optional(),
-      max_fat_g: z.number().finite().min(0).max(150).optional(),
-      min_fiber_g: z.number().finite().min(0).max(60).optional(),
-      max_sodium_mg: z.number().finite().min(0).max(5000).optional(),
-      max_sugar_g: z.number().finite().min(0).max(150).optional(),
-      tags: z.array(NutritionTagEnum).max(5).optional(),
-      max_price: z.number().int().positive().optional(),
-      max_total: z.number().int().positive().optional(),
-      max_eta: z.number().int().positive().optional(),
-      min_rating: z.number().min(0).max(5).optional(),
-      only_open: z.boolean().optional(),
-      sort: z
-        .enum(['protein_desc', 'calories_asc', 'protein_value_desc', 'eta_asc', 'price_asc', 'rating_desc'])
-        .optional(),
-      limit: z.number().int().min(1).max(40).optional(),
+      description: 'Search safe open-restaurant dishes filtered by estimated macros (calories, protein, carbs, fat, fiber, sodium, sugar) and nutrition tags.',
+      inputSchema: {
+        city: z.string().optional(),
+        cuisine: z.string().optional(),
+        query: z.string().optional(),
+        diet: DietEnum.optional(),
+        jain_only: z.boolean().optional(),
+        min_protein_g: z.number().finite().min(0).max(150).optional(),
+        max_calories: z.number().finite().min(20).max(3000).optional(),
+        max_carbs_g: z.number().finite().min(0).max(300).optional(),
+        max_fat_g: z.number().finite().min(0).max(150).optional(),
+        min_fiber_g: z.number().finite().min(0).max(60).optional(),
+        max_sodium_mg: z.number().finite().min(0).max(5000).optional(),
+        max_sugar_g: z.number().finite().min(0).max(150).optional(),
+        tags: z.array(NutritionTagEnum).max(5).optional(),
+        max_price: z.number().int().positive().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+        min_rating: z.number().min(0).max(5).optional(),
+        only_open: z.boolean().optional(),
+        sort: z
+          .enum(['protein_desc', 'calories_asc', 'protein_value_desc', 'eta_asc', 'price_asc', 'rating_desc'])
+          .optional(),
+        limit: z.number().int().min(1).max(40).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('search_by_nutrition', 'catalog:read', async () =>
@@ -530,42 +607,51 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_dish_nutrition',
-    'Get deterministic estimated nutrition macros and tags for a single dish ID (e.g. D0001).',
-    { dish_id: z.string().regex(/^D\d{4}$/) },
+    {
+      description: 'Get deterministic estimated nutrition macros and tags for a single dish ID (e.g. D0001).',
+      inputSchema: { dish_id: z.string().regex(/^D\d{4}$/) },
+      outputSchema: AnyObjectOutputSchema,
+    },
     async ({ dish_id }) =>
       runWithScope('get_dish_nutrition', 'catalog:read', async () =>
         service.batch2.getDishNutrition(user, dish_id),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_cart_nutrition_summary',
-    'Get estimated macro totals and protein-per-₹100 for the active cart.',
-    {},
+    {
+      description: 'Get estimated macro totals and protein-per-₹100 for the active cart.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('get_cart_nutrition_summary', 'catalog:read', async () =>
         service.batch2.getCartNutritionSummary(user),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_context_recommendations',
-    'Get weather- and IST meal-window-aware dish recommendations with rain ETA buffer and score breakdown.',
     {
-      city: z.string().optional(),
-      cuisine: z.string().optional(),
-      diet: DietEnum.optional(),
-      jain_only: z.boolean().optional(),
-      max_total: z.number().int().positive().optional(),
-      max_eta: z.number().int().positive().optional(),
-      min_protein_g: z.number().finite().min(0).max(150).optional(),
-      max_calories: z.number().finite().min(20).max(3000).optional(),
-      weather_override: WeatherBucketEnum.optional(),
-      meal_window_override: MealWindowEnum.optional(),
-      mood: z.enum(['comfort', 'light', 'high_protein', 'spicy', 'quick']).optional(),
-      limit: z.number().int().min(1).max(30).optional(),
+      description: 'Get weather- and IST meal-window-aware dish recommendations with rain ETA buffer and score breakdown.',
+      inputSchema: {
+        city: z.string().optional(),
+        cuisine: z.string().optional(),
+        diet: DietEnum.optional(),
+        jain_only: z.boolean().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+        min_protein_g: z.number().finite().min(0).max(150).optional(),
+        max_calories: z.number().finite().min(20).max(3000).optional(),
+        weather_override: WeatherBucketEnum.optional(),
+        meal_window_override: MealWindowEnum.optional(),
+        mood: z.enum(['comfort', 'light', 'high_protein', 'spicy', 'quick']).optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('get_context_recommendations', 'catalog:read', async () =>
@@ -573,12 +659,15 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'compare_options',
-    'Compare 2–5 dishes (dish_ids) OR 2–5 restaurants (restaurant_ids) side by side with safe winner badges and deltas.',
     {
-      dish_ids: z.array(z.string().regex(/^D\d{4}$/)).min(2).max(5).optional(),
-      restaurant_ids: z.array(z.string().regex(/^R\d{3}$/)).min(2).max(5).optional(),
+      description: 'Compare 2–5 dishes (dish_ids) OR 2–5 restaurants (restaurant_ids) side by side with safe winner badges and deltas.',
+      inputSchema: {
+        dish_ids: z.array(z.string().regex(/^D\d{4}$/)).min(2).max(5).optional(),
+        restaurant_ids: z.array(z.string().regex(/^R\d{3}$/)).min(2).max(5).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('compare_options', 'catalog:read', async () =>
@@ -586,29 +675,32 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_collections',
-    'List all 8 context-boosted curated meal collections, or pass slug to fetch matching dishes for one collection.',
     {
-      slug: z
-        .enum([
-          'high-protein-fuel',
-          'under-250-budget',
-          'rainy-day-comfort',
-          'light-and-balanced',
-          'express-25-min',
-          'jain-pure-picks',
-          'late-night-cravings',
-          'crowd-pleasers-top-rated',
-        ])
-        .optional(),
-      city: z.string().optional(),
-      max_total: z.number().int().positive().optional(),
-      max_eta: z.number().int().positive().optional(),
-      weather_override: WeatherBucketEnum.optional(),
-      meal_window_override: MealWindowEnum.optional(),
-      include_ineligible: z.boolean().optional(),
-      limit: z.number().int().min(1).max(40).optional(),
+      description: 'List all 8 context-boosted curated meal collections, or pass slug to fetch matching dishes for one collection.',
+      inputSchema: {
+        slug: z
+          .enum([
+            'high-protein-fuel',
+            'under-250-budget',
+            'rainy-day-comfort',
+            'light-and-balanced',
+            'express-25-min',
+            'jain-pure-picks',
+            'late-night-cravings',
+            'crowd-pleasers-top-rated',
+          ])
+          .optional(),
+        city: z.string().optional(),
+        max_total: z.number().int().positive().optional(),
+        max_eta: z.number().int().positive().optional(),
+        weather_override: WeatherBucketEnum.optional(),
+        meal_window_override: MealWindowEnum.optional(),
+        include_ineligible: z.boolean().optional(),
+        limit: z.number().int().min(1).max(40).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ slug, ...params }) =>
       runWithScope('get_collections', 'catalog:read', async () =>
@@ -619,28 +711,34 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
   );
 
   // --- Batch 3 Tools ---
-  server.tool(
+  server.registerTool(
     'get_taste_memory',
-    'Return the authenticated user non-safety taste memory profile (spice range, liked/disliked cuisines and ingredients, favorites, notes).',
-    {},
+    {
+      description: 'Return the authenticated user non-safety taste memory profile (spice range, liked/disliked cuisines and ingredients, favorites, notes).',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('get_taste_memory', 'catalog:read', async () =>
         service.batch3.getTasteMemory(user),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'update_taste_memory',
-    'Update non-safety taste memory preferences (never overrides diet or allergen safety checks).',
     {
-      preferred_spice_min: z.number().int().min(0).max(5).nullable().optional(),
-      preferred_spice_max: z.number().int().min(0).max(5).nullable().optional(),
-      liked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
-      disliked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
-      liked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
-      disliked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
-      favorite_dish_ids: z.array(z.string().regex(/^D\d{4}$/)).max(12).optional(),
-      notes: z.string().trim().max(200).nullable().optional(),
+      description: 'Update non-safety taste memory preferences (never overrides diet or allergen safety checks).',
+      inputSchema: {
+        preferred_spice_min: z.number().int().min(0).max(5).nullable().optional(),
+        preferred_spice_max: z.number().int().min(0).max(5).nullable().optional(),
+        liked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+        disliked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+        liked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+        disliked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+        favorite_dish_ids: z.array(z.string().regex(/^D\d{4}$/)).max(12).optional(),
+        notes: z.string().trim().max(200).nullable().optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('update_taste_memory', 'cart:write', async () =>
@@ -648,13 +746,16 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'submit_order_review',
-    'Submit a 1–5 star rating and optional text review for an order with deterministic sentiment analysis.',
     {
-      order_id: z.string().min(1),
-      rating: z.number().int().min(1).max(5),
-      text: z.string().trim().max(400).optional(),
+      description: 'Submit a 1–5 star rating and optional text review for an order with deterministic sentiment analysis.',
+      inputSchema: {
+        order_id: z.string().min(1),
+        rating: z.number().int().min(1).max(5),
+        text: z.string().trim().max(400).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('submit_order_review', 'cart:write', async () =>
@@ -662,11 +763,14 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'list_reviews',
-    'List submitted order reviews and average rating/sentiment, optionally filtered by restaurant_id.',
     {
-      restaurant_id: z.string().regex(/^R\d{3}$/).optional(),
+      description: 'List submitted order reviews and average rating/sentiment, optionally filtered by restaurant_id.',
+      inputSchema: {
+        restaurant_id: z.string().regex(/^R\d{3}$/).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ restaurant_id }) =>
       runWithScope('list_reviews', 'catalog:read', async () =>
@@ -674,10 +778,13 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'get_order_analytics',
-    'Get personal order and spend analytics (monthly spend, top cuisines, restaurants, dishes, peak IST window, cancellation rate).',
-    {},
+    {
+      description: 'Get personal order and spend analytics (monthly spend, top cuisines, restaurants, dishes, peak IST window, cancellation rate).',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('get_order_analytics', 'catalog:read', async () =>
         service.batch3.getOrderAnalytics(user),
@@ -685,12 +792,15 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
   );
 
   // --- Batch 4 Tools ---
-  server.tool(
+  server.registerTool(
     'create_group_room',
-    'Create a shareable group order room (GRP-XXXX).',
     {
-      title: z.string().trim().min(1).max(60).optional(),
-      host_name: z.string().trim().min(1).max(40).optional(),
+      description: 'Create a shareable group order room (GRP-XXXX).',
+      inputSchema: {
+        title: z.string().trim().min(1).max(60).optional(),
+        host_name: z.string().trim().min(1).max(40).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async (args) =>
       runWithScope('create_group_room', 'cart:write', async () =>
@@ -698,22 +808,28 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'list_group_rooms',
-    'List all group order rooms hosted by the authenticated user.',
-    {},
+    {
+      description: 'List all group order rooms hosted by the authenticated user.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('list_group_rooms', 'catalog:read', async () =>
         service.batch4.listGroupRooms(user),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'join_group_room',
-    'Add a participant display name to an open group order room.',
     {
-      code: z.string().trim().min(1).max(20),
-      participant_name: z.string().trim().min(1).max(40),
+      description: 'Add a participant display name to an open group order room.',
+      inputSchema: {
+        code: z.string().trim().min(1).max(20),
+        participant_name: z.string().trim().min(1).max(40),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ code, participant_name }) =>
       runWithScope('join_group_room', 'cart:write', async () =>
@@ -721,14 +837,17 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'add_group_room_item',
-    'Add a dish to an open group order room on behalf of a participant.',
     {
-      code: z.string().trim().min(1).max(20),
-      participant_name: z.string().trim().min(1).max(40),
-      dish_id: z.string().regex(/^D\d{4}$/),
-      quantity: z.number().int().min(1).max(20).optional(),
+      description: 'Add a dish to an open group order room on behalf of a participant.',
+      inputSchema: {
+        code: z.string().trim().min(1).max(20),
+        participant_name: z.string().trim().min(1).max(40),
+        dish_id: z.string().regex(/^D\d{4}$/),
+        quantity: z.number().int().min(1).max(20).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ code, participant_name, dish_id, quantity }) =>
       runWithScope('add_group_room_item', 'cart:write', async () =>
@@ -736,13 +855,16 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'split_group_bill',
-    'Split a group room bill evenly, itemized, or by custom percentages.',
     {
-      code: z.string().trim().min(1).max(20),
-      mode: SplitModeEnum,
-      custom_percents: z.record(z.string(), z.number().finite().min(0).max(100)).optional(),
+      description: 'Split a group room bill evenly, itemized, or by custom percentages.',
+      inputSchema: {
+        code: z.string().trim().min(1).max(20),
+        mode: SplitModeEnum,
+        custom_percents: z.record(z.string(), z.number().finite().min(0).max(100)).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ code, mode, custom_percents }) =>
       runWithScope('split_group_bill', 'catalog:read', async () =>
@@ -750,22 +872,28 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'list_coupons',
-    'List all available promo codes in the coupon catalog.',
-    {},
+    {
+      description: 'List all available promo codes in the coupon catalog.',
+      inputSchema: {},
+      outputSchema: AnyObjectOutputSchema,
+    },
     async () =>
       runWithScope('list_coupons', 'catalog:read', async () =>
         service.batch4.listCoupons(),
       ),
   );
 
-  server.tool(
+  server.registerTool(
     'preview_coupon',
-    'Validate and simulate a promo code discount against the active cart or explicit subtotal.',
     {
-      code: z.string().trim().min(1).max(30),
-      subtotal: z.number().finite().min(0).max(100_000).optional(),
+      description: 'Validate and simulate a promo code discount against the active cart or explicit subtotal.',
+      inputSchema: {
+        code: z.string().trim().min(1).max(30),
+        subtotal: z.number().finite().min(0).max(100_000).optional(),
+      },
+      outputSchema: AnyObjectOutputSchema,
     },
     async ({ code, subtotal }) =>
       runWithScope('preview_coupon', 'catalog:read', async () =>

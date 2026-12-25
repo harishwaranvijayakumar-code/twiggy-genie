@@ -384,7 +384,6 @@ export const api = {
           balance = wallet.balance;
         }
       } catch (err) {
-        // Allow graceful fallback until /api/wallet is implemented on the server
         if (!(err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501))) {
           throw err;
         }
@@ -491,4 +490,106 @@ export const api = {
     });
     await consumeSse(res, onEvent, signal);
   },
+
+  // --- Batch 1: Addresses, Eco Prefs & Twiggy One ---
+  listAddresses: (token: string, restaurantId?: string) =>
+    requestJson<any>(
+      `/api/addresses${restaurantId ? `?restaurant_id=${encodeURIComponent(restaurantId)}` : ''}`,
+      {},
+      token,
+    ),
+
+  createAddress: (
+    token: string,
+    body: { tag?: string; label: string; address: string; city: string; set_active?: boolean },
+  ) => requestJson<any>('/api/addresses', { method: 'POST', body: JSON.stringify(body) }, token),
+
+  activateAddress: (token: string, id: string) =>
+    requestJson<any>(`/api/addresses/${encodeURIComponent(id)}/activate`, { method: 'POST' }, token),
+
+  updateEcoPreferences: (
+    token: string,
+    addressId: string,
+    body: { cutlery_opt_out?: boolean; drop_off_preset?: string },
+  ) =>
+    requestJson<any>(
+      `/api/addresses/${encodeURIComponent(addressId)}/preferences`,
+      { method: 'PUT', body: JSON.stringify(body) },
+      token,
+    ),
+
+  getMembership: (token: string) => requestJson<any>('/api/membership', {}, token),
+
+  getMembershipSavings: (token: string) => requestJson<any>('/api/membership/savings', {}, token),
+
+  subscribeMembership: (token: string, plan_id: 'FREE' | 'ONE_LITE' | 'ONE' | 'ONE_BLCK') =>
+    requestJson<any>('/api/membership/subscribe', { method: 'POST', body: JSON.stringify({ plan_id }) }, token),
+
+  // --- Batch 2: Nutrition, Context Picks & Collections ---
+  searchNutrition: (token: string, params: { min_protein_g?: number; max_calories?: number; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params.min_protein_g) qs.set('min_protein_g', String(params.min_protein_g));
+    if (params.max_calories) qs.set('max_calories', String(params.max_calories));
+    qs.set('limit', String(params.limit ?? 8));
+    return requestJson<any>(`/api/nutrition/search?${qs.toString()}`, {}, token);
+  },
+
+  getContextRecommendations: (token: string, params: { weather_override?: string; mood?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params.weather_override) qs.set('weather_override', params.weather_override);
+    if (params.mood) qs.set('mood', params.mood);
+    qs.set('limit', String(params.limit ?? 6));
+    return requestJson<any>(`/api/recommendations/context?${qs.toString()}`, {}, token);
+  },
+
+  getCollections: (token: string) => requestJson<any>('/api/collections', {}, token),
+
+  getCartNutrition: (token: string) => requestJson<any>('/api/cart/nutrition', {}, token),
+
+  // --- Batch 3: Taste Memory, Reviews & Analytics ---
+  getTasteMemory: (token: string) => requestJson<any>('/api/taste-memory', {}, token),
+
+  updateTasteMemory: (
+    token: string,
+    body: { liked_cuisines?: string[]; preferred_spice_max?: number | null; notes?: string | null },
+  ) => requestJson<any>('/api/taste-memory', { method: 'PATCH', body: JSON.stringify(body) }, token),
+
+  listReviews: (token: string) => requestJson<any>('/api/reviews', {}, token),
+
+  submitOrderReview: (token: string, orderId: string, body: { rating: number; text?: string }) =>
+    requestJson<any>(`/api/orders/${encodeURIComponent(orderId)}/review`, { method: 'POST', body: JSON.stringify(body) }, token),
+
+  getOrderAnalytics: (token: string) => requestJson<any>('/api/analytics/orders', {}, token),
+
+  // --- Batch 4: Group Orders, Bill Splitter & Coupons ---
+  listGroupRooms: (token: string) => requestJson<any>('/api/group-orders', {}, token),
+
+  createGroupRoom: (token: string, title: string) =>
+    requestJson<any>('/api/group-orders', { method: 'POST', body: JSON.stringify({ title }) }, token),
+
+  joinGroupRoom: (token: string, code: string, participant_name: string) =>
+    requestJson<any>(
+      `/api/group-orders/${encodeURIComponent(code)}/join`,
+      { method: 'POST', body: JSON.stringify({ participant_name }) },
+      token,
+    ),
+
+  addGroupRoomItem: (token: string, code: string, body: { participant_name: string; dish_id: string; quantity?: number }) =>
+    requestJson<any>(`/api/group-orders/${encodeURIComponent(code)}/items`, { method: 'POST', body: JSON.stringify(body) }, token),
+
+  splitGroupBill: (token: string, code: string, mode: 'EVEN' | 'ITEMIZED') =>
+    requestJson<any>(
+      `/api/group-orders/${encodeURIComponent(code)}/split`,
+      { method: 'POST', body: JSON.stringify({ mode }) },
+      token,
+    ),
+
+  listCoupons: (token: string) => requestJson<any>('/api/coupons', {}, token),
+
+  previewCoupon: (token: string, code: string, subtotal?: number) =>
+    requestJson<any>(
+      '/api/coupons/preview',
+      { method: 'POST', body: JSON.stringify({ code, ...(subtotal !== undefined ? { subtotal } : {}) }) },
+      token,
+    ),
 };

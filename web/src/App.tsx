@@ -64,6 +64,7 @@ import {
 } from './components/Cards';
 import { MarkdownText } from './components/MarkdownText';
 import { AccountDrawer, AdversarialDrawer } from './components/Drawers';
+import { FeaturesStudio } from './components/FeaturesStudio';
 import { JudgeEvidenceModal } from './components/JudgeEvidenceModal';
 import { TwiggyPayModal } from './components/TwiggyPayModal';
 import {
@@ -74,7 +75,7 @@ import {
   RelaxationChips,
 } from './components/V213Panels';
 
-type View = 'home' | 'chat' | 'menu' | 'cart' | 'orders';
+type View = 'home' | 'chat' | 'menu' | 'cart' | 'orders' | 'studio';
 
 interface ShelfItem {
   dish: any;
@@ -143,7 +144,7 @@ export default function App() {
   const [context, setContext] = useState<ContextData | null>(null);
   const [view, setView] = useState<View>(() => {
     const h = window.location.hash.replace(/^#/, '').split('?')[0];
-    return (['home', 'menu', 'chat', 'cart', 'orders'].includes(h) ? h : 'home') as View;
+    return (['home', 'menu', 'chat', 'cart', 'orders', 'studio'].includes(h) ? h : 'home') as View;
   });
   const [cart, setCart] = useState<any>({ items: [], total: 0 });
   const [orders, setOrders] = useState<any[]>([]);
@@ -910,7 +911,6 @@ export default function App() {
         msg,
         history,
         (event, data) => {
-          // Keep side effects outside state updaters (StrictMode safe)
           if (event === 'card') {
             if (data.cardType === 'cart') {
               setCart(data.data);
@@ -971,7 +971,6 @@ export default function App() {
         wantsAutoOrder,
       );
 
-      // Client-side zero-approval fallback while /api/chat/stream backend auto-order isn't deployed yet
       const confId = String(pendingPreview?.confirmation_id ?? '');
       if (wantsAutoOrder && !sawOrderCard && confId && !autoCheckedOutIdsRef.current.has(confId)) {
         autoCheckedOutIdsRef.current.add(confId);
@@ -1092,7 +1091,7 @@ export default function App() {
   const mcpUrl = `${window.location.origin}/mcp`;
 
   useEffect(() => {
-    const valid = ['home', 'menu', 'chat', 'cart', 'orders'];
+    const valid = ['home', 'menu', 'chat', 'cart', 'orders', 'studio'];
     const currentHash = window.location.hash;
     if (!(view === 'cart' && currentHash.includes('group='))) {
       const targetHash = `#${view}`;
@@ -1338,7 +1337,7 @@ export default function App() {
         return;
       }
       if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const keyMap: Record<string, View> = { '1': 'home', '2': 'menu', '3': 'chat', '4': 'cart', '5': 'orders' };
+        const keyMap: Record<string, View> = { '1': 'home', '2': 'menu', '3': 'chat', '4': 'cart', '5': 'orders', '6': 'studio' };
         if (keyMap[e.key]) {
           setView(keyMap[e.key]);
           return;
@@ -1653,6 +1652,9 @@ export default function App() {
             </button>
             <button type="button" className={`ed-nav-link ${view === 'chat' ? 'active' : ''}`} onClick={() => setView('chat')}>
               Genie
+            </button>
+            <button type="button" className={`ed-nav-link ${view === 'studio' ? 'active' : ''}`} onClick={() => setView('studio')}>
+              Studio
             </button>
             <button type="button" className="ed-nav-link" onClick={() => setAdvOpen(true)}>
               Safety
@@ -2479,6 +2481,11 @@ export default function App() {
         </main>
       )}
 
+      {/* ==================== STUDIO VIEW (BATCHES 1-4) ==================== */}
+      {view === 'studio' && (
+        <FeaturesStudio token={token ?? ''} onAddDish={handleAddDish} showToast={showToast} />
+      )}
+
       {cartCount > 0 && view !== 'cart' && (
         <aside className="mini-cart-bar" role="region" aria-label="Cart summary">
           <div className="flex-between">
@@ -2508,6 +2515,7 @@ export default function App() {
             <div className="ed-footer-list">
               <button type="button" onClick={() => setView('menu')}>Browse Menu</button>
               <button type="button" onClick={() => setView('chat')}>Genie Chat</button>
+              <button type="button" onClick={() => setView('studio')}>Genie Studio</button>
               <button type="button" onClick={() => setView('cart')}>Your Bag</button>
               <button type="button" onClick={() => setView('orders')}>Track Orders</button>
             </div>
@@ -2640,6 +2648,7 @@ export default function App() {
                 ['3', 'Jump to Genie Chat'],
                 ['4', 'Jump to Your Bag'],
                 ['5', 'Jump to Orders'],
+                ['6', 'Jump to Genie Studio'],
               ].map(([key, desc]) => (
                 <div key={key} className="v210-shortcut-row"><kbd className="v210-kbd">{key}</kbd><span>{desc}</span></div>
               ))}

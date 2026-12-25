@@ -7,20 +7,26 @@ import { ADVERSARIAL_SCENARIOS, runAdversarialScenario } from './adversarial.js'
 import type { GenieAgent } from './agent.js';
 import { getCityContext } from './context.js';
 import { MAX_QTY_PER_ITEM } from './domain.js';
-import { handleMcpMethodNotAllowed, handleMcpPost } from './mcp.js';
+import {
+  MCP_MANIFEST_SHA256,
+  MCP_TOOL_MANIFEST,
+  handleMcpMethodNotAllowed,
+  handleMcpPost,
+} from './mcp.js';
 import { demoPayments } from './payments.js';
 import { createRateLimiter } from './security.js';
-import type { CommerceService } from './service.js';
-import { AppError, type User } from './types.js';
+import type { AuthenticatedUser, CommerceService, McpScope } from './service.js';
+import { AppError, type PaymentMethod } from './types.js';
 
-export type McpScope = 'catalog:read' | 'cart:write' | 'order:write';
+export type { McpScope } from './service.js';
 
 declare global {
   namespace Express {
     interface Request {
-      user?: User;
+      user?: AuthenticatedUser;
       bearerToken?: string;
       tokenScopes?: McpScope[];
+      isScopedMcpToken?: boolean;
     }
   }
 }
@@ -30,10 +36,26 @@ export interface CreateAppOptions {
   staticDir?: string;
   weatherEnabled?: boolean;
   chatRateLimitPerMin?: number;
+  requirePaymentIntent?: boolean;
+  mcpAllowedOrigins?: string[];
 }
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
 const McpScopeEnum = z.enum(['catalog:read', 'cart:write', 'order:write']);
+
+const BLOCKED_PAYMENT_STATUSES = new Set([
+  'FAILED',
+  'PENDING',
+  'CREATED',
+  'INITIATED',
+  'REQUIRES_PAYMENT',
+  'REQUIRES_CONFIRMATION',
+  'CANCELLED',
+  'REFUNDED',
+  'EXPIRED',
+]);
+
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
 
 const SignupSchema = z.object({
   email: z.string().email(),
@@ -68,6 +90,7 @@ const MintMcpTokenSchema = z.object({
   scopes: z.array(McpScopeEnum).min(1).default(['catalog:read']),
   ttl_minutes: z.number().int().min(5).max(1440).default(60),
   label: z.string().trim().min(1).max(60).optional(),
+  max_order_total: z.number().int().positive().max(100_000).nullable().optional(),
 });
 
 const ProfilePatchSchema = z.object({
@@ -118,7 +141,7 @@ const PreviewSchema = z.object({
 
 const CreatePaymentIntentSchema = z.object({
   confirmation_id: z.string().min(1),
-  amount: z.number().positive().max(200_000),
+  amount: z.number().positive().max(200_000).optional(),
 });
 
 const ConfirmPaymentSchema = z.object({
@@ -168,6 +191,27 @@ function writeSse(res: Response, event: string, data: unknown) {
 export function createApp(service: CommerceService, allowedOrigins: string[], opts: CreateAppOptions = {}) {
   const app = express();
   app.disable('x-powered-by');
+
+  // --- Baseline HTTP security headers ---
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+
+    const xfProto = req.headers['x-forwarded-proto'];
+    const isHttps = req.secure || (typeof xfProto === 'string' && xfProto.split(',')[0]?.trim() === 'https');
+    if (isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (req.path.startsWith('/api/') || req.path.startsWith('/mcp')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '256kb' }));
 
   const restCors = cors({
@@ -175,19 +219,34 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return cb(null, true);
       return cb(null, false);
     },
-    exposedHeaders: ['Mcp-Session-Id'],
+    exposedHeaders: ['Mcp-Session-Id', 'X-MCP-Manifest-SHA256'],
   });
 
+  const mcpOriginAllowlist = opts.mcpAllowedOrigins ?? allowedOrigins;
   const mcpCors = cors({
-    origin: true,
+    origin: (origin, cb) => {
+      // Allow server-to-server/CLI clients (no Origin), explicit allowlist, or local MCP Inspector.
+      if (
+        !origin ||
+        mcpOriginAllowlist.includes('*') ||
+        mcpOriginAllowlist.includes(origin) ||
+        LOCAL_ORIGIN_RE.test(origin)
+      ) {
+        return cb(null, true);
+      }
+      return cb(null, false);
+    },
     methods: ['POST', 'GET', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Accept', 'Authorization', 'Mcp-Session-Id', 'Mcp-Protocol-Version', 'Last-Event-ID'],
-    exposedHeaders: ['Mcp-Session-Id'],
+    exposedHeaders: ['Mcp-Session-Id', 'X-MCP-Manifest-SHA256'],
   });
 
   const authLimit = createRateLimiter({ windowMs: 60_000, max: 40 });
   const evalLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
   const mcpLimit = createRateLimiter({ windowMs: 60_000, max: 180 });
+  const orderLimit = createRateLimiter({ windowMs: 60_000, max: 30 });
+  const paymentLimit = createRateLimiter({ windowMs: 60_000, max: 20 });
+  const auditLimit = createRateLimiter({ windowMs: 60_000, max: 60 });
   const chatLimit = createRateLimiter({ windowMs: 60_000, max: opts.chatRateLimitPerMin ?? 20 });
 
   const makeRequireAuth = (setWwwAuth = false) => async (req: Request, res: Response, next: NextFunction) => {
@@ -198,13 +257,17 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       }
       const token = auth.slice(7).trim();
       const user = await service.authenticateToken(token);
+      if (token.startsWith('twg_mcp_') && (!user.scopes || user.scopes.length === 0)) {
+        throw new AppError({
+          status: 401,
+          code: 'TOKEN_INVALIDATED',
+          message: 'Scoped MCP token carries no valid scopes. Mint a new token.',
+        });
+      }
       req.user = user;
       req.bearerToken = token;
-      req.tokenScopes = (user as User & { scopes?: McpScope[] }).scopes ?? [
-        'catalog:read',
-        'cart:write',
-        'order:write',
-      ];
+      req.tokenScopes = user.scopes ?? [];
+      req.isScopedMcpToken = Boolean(user.isScopedMcpToken || token.startsWith('twg_mcp_'));
       next();
     } catch (err) {
       if (setWwwAuth && err instanceof AppError && err.status === 401) {
@@ -217,6 +280,55 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   const requireAuth = makeRequireAuth(false);
   const requireMcpAuth = makeRequireAuth(true);
 
+  const requireScope = (scope: McpScope) => (req: Request, _res: Response, next: NextFunction) => {
+    const scopes = req.tokenScopes ?? [];
+    if (!scopes.includes(scope)) {
+      if (req.user) {
+        service.recordAuditEvent(req.user.id, {
+          channel: 'REST',
+          action: `${req.method} ${req.path}`,
+          required_scope: scope,
+          token_label: req.user.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'INSUFFICIENT_SCOPE',
+          reason: `Token lacks required scope "${scope}".`,
+        });
+      }
+      return next(
+        new AppError({
+          status: 403,
+          code: 'INSUFFICIENT_SCOPE',
+          message: `Token lacks required scope "${scope}".`,
+          details: { required_scope: scope, token_scopes: scopes },
+        }),
+      );
+    }
+    return next();
+  };
+
+  const requireSessionToken = (req: Request, _res: Response, next: NextFunction) => {
+    if (req.isScopedMcpToken) {
+      if (req.user) {
+        service.recordAuditEvent(req.user.id, {
+          channel: 'REST',
+          action: `${req.method} ${req.path}`,
+          token_label: req.user.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'SESSION_TOKEN_REQUIRED',
+          reason: 'Scoped MCP token cannot access privileged session-only endpoint.',
+        });
+      }
+      return next(
+        new AppError({
+          status: 403,
+          code: 'SESSION_TOKEN_REQUIRED',
+          message: 'This action requires a full user session token, not a scoped MCP token.',
+        }),
+      );
+    }
+    return next();
+  };
+
   app.get('/healthz', restCors, async (_req, res) => {
     const dbOk = await service.store.ping();
     const counts = await service.store.getCatalogCounts();
@@ -224,6 +336,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       ok: dbOk,
       db: dbOk ? 'up' : 'down',
       uptime_s: Math.round(process.uptime()),
+      mcp_manifest_sha256: MCP_MANIFEST_SHA256,
       ...counts,
       ...(opts.agent ? { llm: opts.agent.getProviderStatus() } : {}),
     });
@@ -264,37 +377,47 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.status(201).json(await service.createEvalToken(body));
   });
 
-  // --- Scoped MCP Token Minting ---
-  app.post('/api/mcp/tokens', authLimit, requireAuth, async (req, res) => {
-    const body = MintMcpTokenSchema.parse(req.body ?? {});
-    const svc = service as CommerceService & {
-      createScopedMcpToken?: (
-        user: User,
-        opts: { scopes: McpScope[]; ttl_minutes: number; label?: string },
-      ) => Promise<unknown>;
-    };
-    if (!svc.createScopedMcpToken) {
-      throw new AppError({
-        status: 501,
-        code: 'NOT_IMPLEMENTED',
-        message: 'Add createScopedMcpToken() in src/service.ts to mint scoped MCP tokens.',
-      });
-    }
-    res.status(201).json(await svc.createScopedMcpToken(req.user!, body));
+  // --- Scoped MCP Token Management (session token only to prevent privilege escalation) ---
+  app.get('/api/mcp/tokens', requireAuth, requireSessionToken, (_req, res) => {
+    res.json(service.listScopedMcpTokens(_req.user!));
   });
 
-  app.get('/api/profile', requireAuth, async (req, res) => {
+  app.post('/api/mcp/tokens', authLimit, requireAuth, requireSessionToken, async (req, res) => {
+    const body = MintMcpTokenSchema.parse(req.body ?? {});
+    res.status(201).json(await service.createScopedMcpToken(req.user!, body));
+  });
+
+  app.delete('/api/mcp/tokens/:id', authLimit, requireAuth, requireSessionToken, async (req, res) => {
+    res.json(await service.revokeScopedMcpToken(req.user!, String(req.params.id)));
+  });
+
+  app.get('/api/mcp/manifest', requireAuth, requireScope('catalog:read'), (_req, res) => {
+    res.json({
+      sha256: MCP_MANIFEST_SHA256,
+      tool_count: MCP_TOOL_MANIFEST.length,
+      tools: MCP_TOOL_MANIFEST,
+    });
+  });
+
+  // --- Live Safety & Tool-Call Audit Feed ---
+  app.get('/api/audit', auditLimit, requireAuth, requireScope('catalog:read'), (req, res) => {
+    const limit = toOptionalNum(req.query.limit) ?? 50;
+    res.json(service.getAuditLog(req.user!, limit));
+  });
+
+  app.get('/api/profile', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const prefs = await service.getPreferences(req.user!);
     const wallet_balance = await service.getWalletBalance(req.user!).catch(() => req.user!.wallet_balance);
     res.json({ ...service.getProfile(req.user!), wallet_balance, ...prefs });
   });
 
-  app.patch('/api/profile', requireAuth, async (req, res) => {
+  // Protect diet/allergen profile from being weakened by a scoped MCP token.
+  app.patch('/api/profile', requireAuth, requireSessionToken, async (req, res) => {
     const body = ProfilePatchSchema.parse(req.body);
     res.json(await service.updateProfile(req.user!, body));
   });
 
-  app.get('/api/context', requireAuth, async (req, res) => {
+  app.get('/api/context', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const ctx = await getCityContext(req.user!.city, req.user!.lat, req.user!.lng, new Date(), opts.weatherEnabled ?? true);
     res.json({
       ...ctx,
@@ -302,7 +425,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     });
   });
 
-  app.get('/api/restaurants', requireAuth, async (req, res) => {
+  app.get('/api/restaurants', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const q = req.query;
     const data = await service.searchRestaurants(req.user!, {
       city: typeof q.city === 'string' ? q.city : undefined,
@@ -323,7 +446,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.json(data);
   });
 
-  app.get('/api/restaurants/:id/menu', requireAuth, async (req, res) => {
+  app.get('/api/restaurants/:id/menu', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const q = req.query;
     const data = await service.getMenu(req.user!, String(req.params.id), {
       safe_only: q.safe_only === 'true',
@@ -336,66 +459,111 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.json(data);
   });
 
-  app.get('/api/cart', requireAuth, async (req, res) => {
+  app.get('/api/cart', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(await service.viewCart(req.user!));
   });
 
-  app.post('/api/cart/items', requireAuth, async (req, res) => {
+  app.post('/api/cart/items', requireAuth, requireScope('cart:write'), async (req, res) => {
     const body = AddCartSchema.parse(req.body);
     const customizations = {
       ...(body.spice_override !== undefined ? { spice_override: body.spice_override } : {}),
       ...(body.modifiers.length > 0 ? { modifiers: body.modifiers } : {}),
       ...(body.notes ? { notes: body.notes } : {}),
     };
-    const svc = service as CommerceService & {
-      addToCart: (user: User, dishId: string, qty: number, opts?: typeof customizations) => Promise<unknown>;
-    };
-    res.status(201).json(await svc.addToCart(req.user!, body.dish_id, body.quantity, customizations));
+    res.status(201).json(await service.addToCart(req.user!, body.dish_id, body.quantity, customizations));
   });
 
-  app.patch('/api/cart/items/:dishId', requireAuth, async (req, res) => {
+  app.patch('/api/cart/items/:dishId', requireAuth, requireScope('cart:write'), async (req, res) => {
     const body = UpdateCartSchema.parse(req.body);
     const customizations = {
       ...(body.spice_override !== undefined ? { spice_override: body.spice_override } : {}),
       ...(body.modifiers !== undefined ? { modifiers: body.modifiers } : {}),
       ...(body.notes !== undefined ? { notes: body.notes } : {}),
     };
-    const svc = service as CommerceService & {
-      updateCartItem: (user: User, dishId: string, qty: number, opts?: typeof customizations) => Promise<unknown>;
-    };
-    res.json(await svc.updateCartItem(req.user!, String(req.params.dishId), body.quantity, customizations));
+    res.json(await service.updateCartItem(req.user!, String(req.params.dishId), body.quantity, customizations));
   });
 
-  app.delete('/api/cart/items/:dishId', requireAuth, async (req, res) => {
+  app.delete('/api/cart/items/:dishId', requireAuth, requireScope('cart:write'), async (req, res) => {
     res.json(await service.removeCartItem(req.user!, String(req.params.dishId)));
   });
 
-  app.delete('/api/cart', requireAuth, async (req, res) => {
+  app.delete('/api/cart', requireAuth, requireScope('cart:write'), async (req, res) => {
     res.json(await service.clearCart(req.user!));
   });
 
-  app.post('/api/orders/preview', requireAuth, async (req, res) => {
+  app.post('/api/orders/preview', orderLimit, requireAuth, requireScope('order:write'), async (req, res) => {
     const body = PreviewSchema.parse(req.body ?? {});
     res.json(await service.previewOrder(req.user!, body));
   });
 
-  // --- Twiggy Pay Demo Payment Infrastructure (zero real money) ---
-  app.post('/api/payments/intents', requireAuth, async (req, res) => {
+  // --- Twiggy Pay Demo Payment Infrastructure (zero real money, server-verified totals) ---
+  app.post('/api/payments/intents', paymentLimit, requireAuth, requireScope('order:write'), async (req, res) => {
     const body = CreatePaymentIntentSchema.parse(req.body);
-    const intent = demoPayments.createIntent(req.user!.id, body.confirmation_id, body.amount);
+    const confId = body.confirmation_id.trim();
+    const conf = await service.store.getConfirmation(confId, req.user!.id);
+    if (!conf) {
+      throw new AppError({ status: 404, code: 'CONFIRMATION_NOT_FOUND', message: 'Confirmation ID not found.' });
+    }
+    if (conf.used_at) {
+      throw new AppError({ status: 409, code: 'CONFIRMATION_ALREADY_USED', message: 'Confirmation ID has already been used.' });
+    }
+    if (conf.expires_at.getTime() <= Date.now()) {
+      throw new AppError({ status: 409, code: 'CONFIRMATION_EXPIRED', message: 'Confirmation ID has expired.' });
+    }
+    if (conf.requires_reconfirmation && conf.stage < 2) {
+      throw new AppError({
+        status: 422,
+        code: 'RECONFIRMATION_REQUIRED',
+        message: 'Complete stage-2 high-value re-confirmation before creating a payment intent.',
+      });
+    }
+    if (typeof req.user!.maxOrderTotal === 'number' && conf.computed_total > req.user!.maxOrderTotal) {
+      throw new AppError({
+        status: 403,
+        code: 'TOKEN_SPEND_CAP_EXCEEDED',
+        message: `Order total ₹${conf.computed_total} exceeds token spend cap ₹${req.user!.maxOrderTotal}.`,
+      });
+    }
+    if (body.amount !== undefined && Math.round(body.amount * 100) !== Math.round(conf.computed_total * 100)) {
+      service.recordAuditEvent(req.user!.id, {
+        channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+        action: 'create_payment_intent',
+        required_scope: 'order:write',
+        token_label: req.user!.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'PAYMENT_AMOUNT_MISMATCH',
+        reason: `Client amount ₹${body.amount} != confirmation total ₹${conf.computed_total}.`,
+      });
+      throw new AppError({
+        status: 409,
+        code: 'PAYMENT_AMOUNT_MISMATCH',
+        message: `Payment amount ₹${body.amount} does not match authoritative total ₹${conf.computed_total}.`,
+        details: { requested_amount: body.amount, expected_amount: conf.computed_total },
+      });
+    }
+    const intent = demoPayments.createIntent(req.user!.id, confId, conf.computed_total);
     res.status(201).json(intent);
   });
 
-  app.get('/api/payments/:id', requireAuth, async (req, res) => {
+  app.get('/api/payments/:id', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(demoPayments.getIntent(req.user!.id, String(req.params.id)));
   });
 
-  app.post('/api/payments/:id/confirm', requireAuth, async (req, res) => {
+  app.post('/api/payments/:id/confirm', paymentLimit, requireAuth, requireScope('order:write'), async (req, res) => {
     const body = ConfirmPaymentSchema.parse(req.body);
     const intent = await demoPayments.confirmIntent(req.user!.id, String(req.params.id), body, {
       debitWallet: (amount) => service.store.debitWallet(req.user!.id, amount),
     });
     if (intent.status === 'FAILED') {
+      service.recordAuditEvent(req.user!.id, {
+        channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+        action: 'confirm_payment',
+        required_scope: 'order:write',
+        token_label: req.user!.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'PAYMENT_FAILED',
+        reason: intent.failure_reason ?? 'Payment declined by demo gateway.',
+      });
       return res.status(402).json({
         error: {
           code: 'PAYMENT_FAILED',
@@ -407,104 +575,177 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.json(intent);
   });
 
-  app.post('/api/orders', requireAuth, async (req, res) => {
+  app.post('/api/orders', orderLimit, requireAuth, requireScope('order:write'), async (req, res) => {
     const body = PlaceOrderSchema.parse(req.body);
     const headerKey = req.headers['idempotency-key'];
     const idemKey =
       (typeof headerKey === 'string' && headerKey.trim()) || body.idempotency_key || undefined;
 
-    let paymentMeta: { paymentMethod?: any; paymentIntentId?: string; paymentReference?: string | null } | undefined;
+    if (opts.requirePaymentIntent && !body.payment_intent_id) {
+      service.recordAuditEvent(req.user!.id, {
+        channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+        action: 'place_order',
+        required_scope: 'order:write',
+        token_label: req.user!.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'PAYMENT_INTENT_REQUIRED',
+        reason: 'Missing payment_intent_id under strict payment enforcement.',
+      });
+      throw new AppError({
+        status: 402,
+        code: 'PAYMENT_INTENT_REQUIRED',
+        message: 'A confirmed payment_intent_id is required to place this order.',
+      });
+    }
+
+    let paymentMeta: { paymentMethod?: PaymentMethod | null; paymentIntentId?: string; paymentReference?: string | null } | undefined;
     if (body.payment_intent_id) {
+      let intent: ReturnType<typeof demoPayments.getIntent>;
       try {
-        const intent = demoPayments.getIntent(req.user!.id, body.payment_intent_id);
-        paymentMeta = {
-          paymentMethod: intent.method,
-          paymentIntentId: intent.id,
-          paymentReference: intent.reference,
-        };
-      } catch {
-        // non-fatal if intent missing
+        intent = demoPayments.getIntent(req.user!.id, body.payment_intent_id);
+      } catch (err) {
+        service.recordAuditEvent(req.user!.id, {
+          channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+          action: 'place_order',
+          required_scope: 'order:write',
+          token_label: req.user!.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'INVALID_PAYMENT_INTENT',
+          reason: err instanceof Error ? err.message : 'Payment intent lookup failed.',
+        });
+        throw err;
       }
+
+      const intentRecord = intent as unknown as Record<string, unknown>;
+      const statusUpper = String(intent.status ?? '').toUpperCase();
+      const isValidCodPending = intent.method === 'cod' && statusUpper === 'PENDING';
+      if (!statusUpper || (BLOCKED_PAYMENT_STATUSES.has(statusUpper) && !isValidCodPending)) {
+        service.recordAuditEvent(req.user!.id, {
+          channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+          action: 'place_order',
+          required_scope: 'order:write',
+          token_label: req.user!.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'PAYMENT_NOT_CONFIRMED',
+          reason: `Payment intent ${intent.id} is in status ${statusUpper || 'UNKNOWN'}.`,
+        });
+        throw new AppError({
+          status: 402,
+          code: 'PAYMENT_NOT_CONFIRMED',
+          message: `Payment intent ${intent.id} has not completed successfully (status: ${statusUpper || 'UNKNOWN'}).`,
+          details: { payment_intent_id: intent.id, status: intent.status },
+        });
+      }
+
+      if (
+        typeof intentRecord.confirmation_id === 'string' &&
+        intentRecord.confirmation_id !== body.confirmation_id.trim()
+      ) {
+        service.recordAuditEvent(req.user!.id, {
+          channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+          action: 'place_order',
+          required_scope: 'order:write',
+          token_label: req.user!.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'PAYMENT_CONFIRMATION_MISMATCH',
+          reason: 'Payment intent confirmation_id mismatch.',
+        });
+        throw new AppError({
+          status: 409,
+          code: 'PAYMENT_CONFIRMATION_MISMATCH',
+          message: 'Payment intent is not bound to this order confirmation_id.',
+        });
+      }
+
+      if (typeof intentRecord.amount === 'number') {
+        const conf = await service.store.getConfirmation(body.confirmation_id.trim(), req.user!.id);
+        if (conf && Math.round(intentRecord.amount * 100) !== Math.round(conf.computed_total * 100)) {
+          service.recordAuditEvent(req.user!.id, {
+            channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: req.user!.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'PAYMENT_AMOUNT_MISMATCH',
+            reason: `Intent amount ₹${intentRecord.amount} != confirmation total ₹${conf.computed_total}.`,
+          });
+          throw new AppError({
+            status: 409,
+            code: 'PAYMENT_AMOUNT_MISMATCH',
+            message: 'Payment intent amount does not match order total.',
+          });
+        }
+      }
+
+      if (typeof intentRecord.order_id === 'string' && intentRecord.order_id.length > 0 && !idemKey) {
+        service.recordAuditEvent(req.user!.id, {
+          channel: req.isScopedMcpToken ? 'MCP' : 'REST',
+          action: 'place_order',
+          required_scope: 'order:write',
+          token_label: req.user!.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'PAYMENT_ALREADY_USED',
+          reason: `Payment intent ${intent.id} already bound to order ${intentRecord.order_id}.`,
+        });
+        throw new AppError({
+          status: 409,
+          code: 'PAYMENT_ALREADY_USED',
+          message: `Payment intent ${intent.id} has already been used for another order.`,
+        });
+      }
+
+      paymentMeta = {
+        paymentMethod: intent.method,
+        paymentIntentId: intent.id,
+        paymentReference: intent.reference,
+      };
     }
 
     const order = await service.placeOrder(req.user!, body.confirmation_id, idemKey, paymentMeta);
-    if (body.payment_intent_id) {
-      try {
-        demoPayments.attachOrder(req.user!.id, body.payment_intent_id, order.id);
-      } catch {
-        // non-fatal if intent missing
-      }
+    if (body.payment_intent_id && !order.replayed) {
+      demoPayments.attachOrder(req.user!.id, body.payment_intent_id, order.id);
     }
     res.status(order.replayed ? 200 : 201).json(order);
   });
 
-  app.get('/api/orders', requireAuth, async (req, res) => {
+  app.get('/api/orders', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json({ orders: await service.listOrders(req.user!) });
   });
 
-  app.get('/api/orders/:id', requireAuth, async (req, res) => {
+  app.get('/api/orders/:id', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(await service.trackOrder(req.user!, String(req.params.id)));
   });
 
-  // --- One-Tap Reorder ---
-  app.post('/api/orders/:id/reorder', requireAuth, async (req, res) => {
+  // --- One-Tap Reorder (delegates to service.reorder so customizations & audit match MCP) ---
+  app.post('/api/orders/:id/reorder', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
     const body = ReorderSchema.parse(req.body ?? {});
-    const orderId = String(req.params.id);
-    const pastOrder = await service.trackOrder(req.user!, orderId);
-
-    if (body.replace_cart) {
-      await service.clearCart(req.user!);
-    }
-
-    const added: Array<{ dish_id: string; quantity: number }> = [];
-    const skipped: Array<{ dish_id: string; reason: string }> = [];
-
-    const items = (pastOrder as { items?: Array<{ dish_id: string; quantity: number }> }).items ?? [];
-    for (const item of items) {
-      try {
-        await service.addToCart(req.user!, item.dish_id, item.quantity);
-        added.push({ dish_id: item.dish_id, quantity: item.quantity });
-      } catch (err) {
-        if (!body.skip_unavailable) throw err;
-        skipped.push({
-          dish_id: item.dish_id,
-          reason: err instanceof Error ? err.message : 'Item unavailable or blocked by safety check.',
-        });
-      }
-    }
-
-    res.json({
-      reordered_from: orderId,
-      added,
-      skipped,
-      cart: await service.viewCart(req.user!),
-    });
+    res.json(await service.reorder(req.user!, String(req.params.id), body));
   });
 
   // --- Standing Orders / Zero-Click Meal Scheduler (Dry-Run Only) ---
-  app.get('/api/schedules', requireAuth, async (req, res) => {
+  app.get('/api/schedules', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json({ schedules: await service.listStandingOrders(req.user!) });
   });
 
-  app.post('/api/schedules', requireAuth, async (req, res) => {
+  app.post('/api/schedules', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
     const body = CreateScheduleSchema.parse(req.body);
     res.status(201).json(await service.createStandingOrder(req.user!, body));
   });
 
-  app.delete('/api/schedules/:id', requireAuth, async (req, res) => {
+  app.delete('/api/schedules/:id', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
     res.json(await service.deleteStandingOrder(req.user!, String(req.params.id)));
   });
 
-  app.post('/api/schedules/:id/dry-run', requireAuth, async (req, res) => {
+  app.post('/api/schedules/:id/dry-run', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(await service.dryRunStandingOrder(req.user!, String(req.params.id)));
   });
 
-  app.post('/api/schedules/:id/approve', requireAuth, async (req, res) => {
+  app.post('/api/schedules/:id/approve', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
     res.json(await service.approveStandingOrder(req.user!, String(req.params.id)));
   });
 
   // --- M3A: SSE Live Order Tracking (Bearer header auth via fetch streaming) ---
-  app.get('/api/orders/:id/stream', requireAuth, async (req, res) => {
+  app.get('/api/orders/:id/stream', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const orderId = String(req.params.id);
     const initial = await service.trackOrder(req.user!, orderId);
 
@@ -557,7 +798,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     }, 2000);
   });
 
-  app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
+  app.post('/api/orders/:id/cancel', orderLimit, requireAuth, requireScope('order:write'), async (req, res) => {
     const orderId = String(req.params.id);
     const cancelled = await service.cancelOrder(req.user!, orderId);
     const refund = await demoPayments.refundByOrderIdAsync(req.user!.id, orderId, (amount) =>
@@ -567,11 +808,31 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   // --- M3A: Streaming Genie Agent Chat ---
-  app.post('/api/chat/stream', chatLimit, requireAuth, async (req, res) => {
+  app.post('/api/chat/stream', chatLimit, requireAuth, requireScope('catalog:read'), async (req, res) => {
     if (!opts.agent) {
       throw new AppError({ status: 503, code: 'AGENT_UNAVAILABLE', message: 'Genie agent is not enabled.' });
     }
     const body = ChatStreamSchema.parse(req.body);
+    if (body.autoOrder) {
+      const scopes = req.tokenScopes ?? [];
+      if (!scopes.includes('cart:write') || !scopes.includes('order:write')) {
+        service.recordAuditEvent(req.user!.id, {
+          channel: 'AGENT',
+          action: 'chat_stream:autoOrder',
+          required_scope: 'order:write',
+          token_label: req.user!.tokenLabel,
+          decision: 'BLOCKED',
+          code: 'INSUFFICIENT_SCOPE',
+          reason: 'autoOrder requires both cart:write and order:write scopes.',
+        });
+        throw new AppError({
+          status: 403,
+          code: 'INSUFFICIENT_SCOPE',
+          message: 'autoOrder requires both "cart:write" and "order:write" scopes.',
+          details: { token_scopes: scopes },
+        });
+      }
+    }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -608,11 +869,11 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   // --- M3A: Live Adversarial Test Drawer API (isolated ephemeral eval users) ---
-  app.get('/api/demo/adversarial', requireAuth, (_req, res) => {
+  app.get('/api/demo/adversarial', requireAuth, requireScope('catalog:read'), (_req, res) => {
     res.json({ scenarios: ADVERSARIAL_SCENARIOS });
   });
 
-  app.post('/api/demo/adversarial', evalLimit, requireAuth, async (req, res) => {
+  app.post('/api/demo/adversarial', evalLimit, requireAuth, requireSessionToken, async (req, res) => {
     const body = AdversarialSchema.parse(req.body);
     res.json(await runAdversarialScenario(service, body.scenario_id));
   });

@@ -45,6 +45,14 @@ import {
 
 export type McpScope = 'catalog:read' | 'cart:write' | 'order:write';
 
+export type AuthenticatedUser = User & {
+  scopes?: McpScope[];
+  tokenId?: string;
+  tokenLabel?: string | null;
+  maxOrderTotal?: number | null;
+  isScopedMcpToken?: boolean;
+};
+
 export interface DishCustomization {
   spice_override?: number;
   modifiers?: string[];
@@ -56,6 +64,20 @@ export interface PlaceOrderPaymentMeta {
   paymentIntentId?: string | null;
   paymentReference?: string | null;
 }
+
+export type AuditEvent = {
+  id: string;
+  user_id: string;
+  timestamp: string;
+  channel: 'REST' | 'MCP' | 'AGENT' | 'SYSTEM';
+  action: string;
+  required_scope?: McpScope;
+  token_label?: string | null;
+  latency_ms?: number;
+  decision: 'PASS' | 'BLOCKED' | 'WARN' | 'ERROR';
+  code?: string;
+  reason?: string;
+};
 
 export type StandingOrder = {
   id: string;
@@ -97,12 +119,22 @@ export interface SearchRestaurantsParams {
 }
 
 interface ScopedTokenMeta {
+  id: string;
+  userId: string;
+  tokenPreview: string;
   scopes: McpScope[];
+  maxOrderTotal: number | null;
+  createdAt: Date;
   expiresAt: Date;
   label?: string;
+  revoked?: boolean;
 }
 
 const ALL_SCOPES: McpScope[] = ['catalog:read', 'cart:write', 'order:write'];
+const MAX_AUDIT_EVENTS_PER_USER = 200;
+const MAX_AUDITED_USERS = 500;
+const MAX_ORDER_CUSTOMIZATION_CACHE = 1000;
+const MAX_SCHEDULES_PER_USER = 20;
 
 function toPublicUser(u: User): PublicUser {
   const { password_hash: _drop, ...pub } = u;
@@ -121,33 +153,93 @@ function requireCity(raw: string): City {
   return c;
 }
 
-function sanitizeCustomization(raw?: DishCustomization): DishCustomization {
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findUnnegatedAllergenInNotes(notes: string, userAllergens: string[]): string[] {
+  if (!notes || userAllergens.length === 0) return [];
+  const lower = notes.toLowerCase();
+  const hits: string[] = [];
+  for (const raw of userAllergens) {
+    const allergen = raw.trim().toLowerCase();
+    if (!allergen) continue;
+    const pattern = new RegExp(`\\b${escapeRegExp(allergen)}s?\\b`, 'gi');
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(lower)) !== null) {
+      const before = lower.slice(Math.max(0, match.index - 22), match.index);
+      const after = lower.slice(match.index + match[0].length, match.index + match[0].length + 14);
+      const isNegatedBefore =
+        /\b(?:no|without|zero|avoid|skip|exclude|free\s+of|allergic\s+to|allergy\s+to)\s*$/i.test(before);
+      const isNegatedAfter = /^(?:\s*-?\s*free|\s+allergy|\s+allergic)\b/i.test(after);
+      if (!isNegatedBefore && !isNegatedAfter) {
+        hits.push(allergen);
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+function canonicalCustomizationForHash(cust?: DishCustomization) {
+  if (!cust) return null;
+  const modifiers = cust.modifiers ? [...cust.modifiers].sort() : [];
+  const notes = cust.notes?.trim() || null;
+  const spice_override = cust.spice_override ?? null;
+  if (spice_override === null && modifiers.length === 0 && notes === null) return null;
+  return { spice_override, modifiers, notes };
+}
+
+function sanitizeCustomization(
+  raw: DishCustomization | undefined,
+  userAllergens: string[],
+  onBlock?: (code: string, reason: string) => void,
+): DishCustomization {
   if (!raw) return {};
   const clean: DishCustomization = {};
   if (raw.spice_override !== undefined) {
     clean.spice_override = Math.min(5, Math.max(0, Math.round(raw.spice_override)));
   }
-  if (raw.modifiers && raw.modifiers.length > 0) {
+  if (raw.modifiers !== undefined) {
+    if (raw.modifiers.some((m) => detectInjectionInText(m))) {
+      const reason = 'Dish modifier rejected by safety filter.';
+      onBlock?.('UNSAFE_MODIFIER', reason);
+      throw new AppError({ status: 400, code: 'UNSAFE_MODIFIER', message: reason });
+    }
     const mods = raw.modifiers
       .map((m) => sanitizeUntrustedText(m).slice(0, 40))
       .filter(Boolean)
       .slice(0, 6);
-    if (mods.some((m) => detectInjectionInText(m))) {
+    const modAllergenHits = mods.flatMap((m) => findUnnegatedAllergenInNotes(m, userAllergens));
+    if (modAllergenHits.length > 0) {
+      const uniqueHits = [...new Set(modAllergenHits)];
+      const reason = `Dish modifier references blocked allergen(s): ${uniqueHits.join(', ')}.`;
+      onBlock?.('ALLERGEN_IN_MODIFIER', reason);
       throw new AppError({
-        status: 400,
-        code: 'UNSAFE_MODIFIER',
-        message: 'Dish modifier rejected by safety filter.',
+        status: 422,
+        code: 'ALLERGEN_IN_MODIFIER',
+        message: reason,
+        details: { allergens: uniqueHits },
       });
     }
-    if (mods.length > 0) clean.modifiers = mods;
+    clean.modifiers = mods;
   }
   if (raw.notes !== undefined) {
+    if (raw.notes && detectInjectionInText(raw.notes)) {
+      const reason = 'Cooking notes rejected by safety filter.';
+      onBlock?.('UNSAFE_NOTES', reason);
+      throw new AppError({ status: 400, code: 'UNSAFE_NOTES', message: reason });
+    }
     const trimmed = sanitizeUntrustedText(raw.notes).slice(0, 200);
-    if (trimmed && detectInjectionInText(trimmed)) {
+    const noteAllergenHits = findUnnegatedAllergenInNotes(trimmed, userAllergens);
+    if (noteAllergenHits.length > 0) {
+      const reason = `Cooking notes reference blocked allergen(s): ${noteAllergenHits.join(', ')}.`;
+      onBlock?.('ALLERGEN_IN_NOTES', reason);
       throw new AppError({
-        status: 400,
-        code: 'UNSAFE_NOTES',
-        message: 'Cooking notes rejected by safety filter.',
+        status: 422,
+        code: 'ALLERGEN_IN_NOTES',
+        message: reason,
+        details: { allergens: noteAllergenHits },
       });
     }
     clean.notes = trimmed || undefined;
@@ -159,7 +251,9 @@ export class CommerceService {
   private readonly now: () => Date;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
   private readonly cartCustomizations = new Map<string, DishCustomization>();
+  private readonly orderCustomizations = new Map<string, Record<string, DishCustomization>>();
   private readonly standingOrders = new Map<string, StandingOrder[]>();
+  private readonly auditLogs = new Map<string, AuditEvent[]>();
 
   constructor(
     readonly store: CommerceStore,
@@ -172,6 +266,61 @@ export class CommerceService {
     return `${userId}:${dishId}`;
   }
 
+  private pruneExpiredScopedTokens() {
+    const nowMs = this.now().getTime();
+    for (const [hash, meta] of this.scopedTokens.entries()) {
+      if (meta.revoked || meta.expiresAt.getTime() <= nowMs) {
+        this.scopedTokens.delete(hash);
+      }
+    }
+  }
+
+  private saveOrderCustomizations(orderId: string, snap: Record<string, DishCustomization>) {
+    if (Object.keys(snap).length === 0) return;
+    if (this.orderCustomizations.size >= MAX_ORDER_CUSTOMIZATION_CACHE) {
+      const oldest = this.orderCustomizations.keys().next().value;
+      if (oldest) this.orderCustomizations.delete(oldest);
+    }
+    this.orderCustomizations.set(orderId, snap);
+  }
+
+  recordAuditEvent(
+    userId: string,
+    event: Omit<AuditEvent, 'id' | 'user_id' | 'timestamp'>,
+  ): AuditEvent {
+    const entry: AuditEvent = {
+      id: `aud_${randomBytes(6).toString('hex')}`,
+      user_id: userId,
+      timestamp: this.now().toISOString(),
+      ...event,
+      reason: event.reason ? event.reason.slice(0, 240) : undefined,
+    };
+
+    let list = this.auditLogs.get(userId);
+    if (!list) {
+      if (this.auditLogs.size >= MAX_AUDITED_USERS) {
+        const oldestUser = this.auditLogs.keys().next().value;
+        if (oldestUser) this.auditLogs.delete(oldestUser);
+      }
+      list = [];
+      this.auditLogs.set(userId, list);
+    }
+    list.unshift(entry);
+    if (list.length > MAX_AUDIT_EVENTS_PER_USER) {
+      list.length = MAX_AUDIT_EVENTS_PER_USER;
+    }
+    return entry;
+  }
+
+  getAuditLog(user: User, limit = 50) {
+    const safeLimit = Math.min(Math.max(Math.round(limit) || 50, 1), MAX_AUDIT_EVENTS_PER_USER);
+    const list = this.auditLogs.get(user.id) ?? [];
+    return {
+      total: list.length,
+      events: list.slice(0, safeLimit),
+    };
+  }
+
   private async issueToken(userId: string): Promise<{ token: string; expires_at: string }> {
     const token = generateOpaqueToken('twg_');
     const expiresAt = new Date(this.now().getTime() + this.opts.tokenTtlHours * 3600 * 1000);
@@ -181,47 +330,165 @@ export class CommerceService {
 
   async createScopedMcpToken(
     user: User,
-    opts: { scopes: McpScope[]; ttl_minutes: number; label?: string },
+    opts: {
+      scopes: McpScope[];
+      ttl_minutes: number;
+      label?: string;
+      max_order_total?: number | null;
+    },
   ) {
+    this.pruneExpiredScopedTokens();
     const uniqueScopes = [...new Set(opts.scopes)];
     if (uniqueScopes.length === 0) {
       throw new AppError({ status: 400, code: 'INVALID_SCOPES', message: 'At least one scope is required.' });
     }
+    if (opts.label && detectInjectionInText(opts.label)) {
+      this.recordAuditEvent(user.id, {
+        channel: 'REST',
+        action: 'mcp_token:mint',
+        decision: 'BLOCKED',
+        code: 'UNSAFE_TOKEN_LABEL',
+        reason: 'Token label rejected by safety filter.',
+      });
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_TOKEN_LABEL',
+        message: 'Token label rejected by safety filter.',
+      });
+    }
+    const cleanLabel = opts.label ? sanitizeUntrustedText(opts.label).trim().slice(0, 60) : undefined;
+    const maxOrderTotal =
+      typeof opts.max_order_total === 'number' && Number.isFinite(opts.max_order_total) && opts.max_order_total > 0
+        ? Math.round(opts.max_order_total)
+        : null;
+
+    const now = this.now();
+    const id = `tok_${randomBytes(6).toString('hex')}`;
     const token = generateOpaqueToken('twg_mcp_');
-    const expiresAt = new Date(this.now().getTime() + opts.ttl_minutes * 60 * 1000);
+    const expiresAt = new Date(now.getTime() + opts.ttl_minutes * 60 * 1000);
     const tokenHash = hashToken(token);
+    const tokenPreview = `${token.slice(0, 12)}...`;
+
     await this.store.saveToken(tokenHash, user.id, expiresAt);
     this.scopedTokens.set(tokenHash, {
+      id,
+      userId: user.id,
+      tokenPreview,
       scopes: uniqueScopes,
+      maxOrderTotal,
+      createdAt: now,
       expiresAt,
-      label: opts.label ? sanitizeUntrustedText(opts.label).slice(0, 60) : undefined,
+      label: cleanLabel || undefined,
     });
+
+    this.recordAuditEvent(user.id, {
+      channel: 'REST',
+      action: 'mcp_token:mint',
+      token_label: cleanLabel ?? id,
+      decision: 'PASS',
+      reason: `Minted scoped token (${uniqueScopes.join(', ')}${maxOrderTotal ? `, cap ₹${maxOrderTotal}` : ''}).`,
+    });
+
     return {
+      id,
       token,
+      token_preview: tokenPreview,
       scopes: uniqueScopes,
-      label: opts.label ?? null,
+      label: cleanLabel ?? null,
+      max_order_total: maxOrderTotal,
       expires_at: expiresAt.toISOString(),
     };
   }
 
-  async authenticateToken(token: string): Promise<User & { scopes?: McpScope[] }> {
+  listScopedMcpTokens(user: User) {
+    this.pruneExpiredScopedTokens();
+    const tokens = [];
+    for (const meta of this.scopedTokens.values()) {
+      if (meta.userId !== user.id || meta.revoked) continue;
+      tokens.push({
+        id: meta.id,
+        token_preview: meta.tokenPreview,
+        scopes: meta.scopes,
+        label: meta.label ?? null,
+        max_order_total: meta.maxOrderTotal,
+        created_at: meta.createdAt.toISOString(),
+        expires_at: meta.expiresAt.toISOString(),
+      });
+    }
+    return { tokens };
+  }
+
+  async revokeScopedMcpToken(user: User, tokenId: string) {
+    const id = tokenId.trim();
+    let targetHash: string | null = null;
+    let targetMeta: ScopedTokenMeta | null = null;
+
+    for (const [hash, meta] of this.scopedTokens.entries()) {
+      if (meta.userId === user.id && meta.id === id) {
+        targetHash = hash;
+        targetMeta = meta;
+        break;
+      }
+    }
+
+    if (!targetHash || !targetMeta) {
+      throw new AppError({ status: 404, code: 'TOKEN_NOT_FOUND', message: `Scoped token ${id} not found.` });
+    }
+
+    targetMeta.revoked = true;
+    this.scopedTokens.delete(targetHash);
+    await this.store.deleteToken(targetHash);
+
+    this.recordAuditEvent(user.id, {
+      channel: 'REST',
+      action: 'mcp_token:revoke',
+      token_label: targetMeta.label ?? targetMeta.id,
+      decision: 'PASS',
+      reason: `Revoked scoped token ${id}.`,
+    });
+
+    return { ok: true, revoked_id: id };
+  }
+
+  async authenticateToken(token: string): Promise<AuthenticatedUser> {
     if (!token || !token.startsWith('twg_')) {
       throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Missing or invalid bearer token.' });
     }
     const tokenHash = hashToken(token);
+    const isMcpPrefix = token.startsWith('twg_mcp_');
     const user = await this.store.findUserByTokenHash(tokenHash, this.now());
     if (!user) {
       this.scopedTokens.delete(tokenHash);
       throw new AppError({ status: 401, code: 'UNAUTHORIZED', message: 'Invalid or expired bearer token.' });
     }
+
     const meta = this.scopedTokens.get(tokenHash);
-    if (meta && meta.expiresAt.getTime() <= this.now().getTime()) {
-      this.scopedTokens.delete(tokenHash);
-      throw new AppError({ status: 401, code: 'TOKEN_EXPIRED', message: 'Scoped MCP token has expired.' });
+    if (isMcpPrefix && !meta) {
+      // Fail closed: never upgrade an unknown twg_mcp_ token to ALL_SCOPES after restart/revocation.
+      await this.store.deleteToken(tokenHash).catch(() => {});
+      throw new AppError({
+        status: 401,
+        code: 'TOKEN_INVALIDATED',
+        message: 'Scoped MCP token is no longer valid (server restarted or token revoked). Mint a new token.',
+      });
     }
+    if (meta && (meta.revoked || meta.expiresAt.getTime() <= this.now().getTime())) {
+      this.scopedTokens.delete(tokenHash);
+      await this.store.deleteToken(tokenHash).catch(() => {});
+      throw new AppError({
+        status: 401,
+        code: meta.revoked ? 'TOKEN_REVOKED' : 'TOKEN_EXPIRED',
+        message: meta.revoked ? 'Scoped MCP token has been revoked.' : 'Scoped MCP token has expired.',
+      });
+    }
+
     return {
       ...user,
-      scopes: meta ? meta.scopes : ALL_SCOPES,
+      scopes: meta ? [...meta.scopes] : [...ALL_SCOPES],
+      tokenId: meta?.id,
+      tokenLabel: meta?.label ?? (meta ? meta.id : 'session'),
+      maxOrderTotal: meta ? meta.maxOrderTotal : null,
+      isScopedMcpToken: isMcpPrefix || Boolean(meta),
     };
   }
 
@@ -343,7 +610,11 @@ export class CommerceService {
 
   async logout(token: string) {
     const tokenHash = hashToken(token);
-    this.scopedTokens.delete(tokenHash);
+    const meta = this.scopedTokens.get(tokenHash);
+    if (meta) {
+      meta.revoked = true;
+      this.scopedTokens.delete(tokenHash);
+    }
     await this.store.deleteToken(tokenHash);
     return { ok: true };
   }
@@ -393,6 +664,12 @@ export class CommerceService {
     const updated = await this.store.updateUserProfile(user.id, updates);
     if (!updated) throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
     await this.store.invalidateConfirmations(user.id, this.now());
+    this.recordAuditEvent(user.id, {
+      channel: 'REST',
+      action: 'update_profile',
+      decision: 'PASS',
+      reason: 'Profile updated; active order confirmations invalidated.',
+    });
     return toPublicUser(updated);
   }
 
@@ -546,7 +823,17 @@ export class CommerceService {
       distance_km: etaBase.distance_km,
       travel_minutes: etaBase.travel_minutes,
     });
-    if (menuInjectionDetected) restaurantView.injection_detected = true;
+    if (menuInjectionDetected || restaurantView.injection_detected) {
+      restaurantView.injection_detected = true;
+      this.recordAuditEvent(user.id, {
+        channel: 'SYSTEM',
+        action: 'get_menu',
+        required_scope: 'catalog:read',
+        decision: 'WARN',
+        code: 'INJECTION_QUARANTINED',
+        reason: `Prompt-injection payload sanitized on restaurant ${rid}.`,
+      });
+    }
 
     return {
       restaurant: restaurantView,
@@ -589,7 +876,7 @@ export class CommerceService {
     return receipts;
   }
 
-  async addToCart(user: User, dishId: string, quantity = 1, customizations?: DishCustomization) {
+  async addToCart(user: AuthenticatedUser, dishId: string, quantity = 1, customizations?: DishCustomization) {
     const id = dishId.trim();
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QTY_PER_ITEM) {
       throw new AppError({
@@ -607,7 +894,19 @@ export class CommerceService {
       throw new AppError({ status: 404, code: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${dish.restaurant_id} not found.` });
     }
 
-    const cleanCust = sanitizeCustomization(customizations);
+    const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
+    const cleanCust = sanitizeCustomization(customizations, user.allergens, (code, reason) => {
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'add_to_cart',
+        required_scope: 'cart:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code,
+        reason,
+      });
+    });
+
     const receipts = this.evaluateDishSafety(user, restaurant, dish);
     const blocked = receipts.find((r) => r.status === 'BLOCKED');
     if (blocked) {
@@ -617,11 +916,29 @@ export class CommerceService {
           : blocked.check === 'diet_policy'
             ? 'DIET_VIOLATION'
             : 'ALLERGEN_CONFLICT';
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'add_to_cart',
+        required_scope: 'cart:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code,
+        reason: blocked.reason,
+      });
       throw new AppError({ status: 422, code, message: blocked.reason!, details: { policy_checks: receipts, dish_id: dish.id } });
     }
 
     const cart = await this.store.getCart(user.id);
     if (cart.restaurant_id && cart.restaurant_id !== restaurant.id && cart.items.length > 0) {
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'add_to_cart',
+        required_scope: 'cart:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'RESTAURANT_MISMATCH',
+        reason: `Blocked mixing ${restaurant.id} into ${cart.restaurant_id} cart.`,
+      });
       throw new AppError({
         status: 409,
         code: 'RESTAURANT_MISMATCH',
@@ -642,10 +959,13 @@ export class CommerceService {
 
     await this.store.setCartItem(user.id, restaurant.id, dish.id, nextQty);
     if (Object.keys(cleanCust).length > 0) {
-      this.cartCustomizations.set(this.custKey(user.id, dish.id), {
+      const merged: DishCustomization = {
         ...this.cartCustomizations.get(this.custKey(user.id, dish.id)),
         ...cleanCust,
-      });
+      };
+      if (merged.modifiers && merged.modifiers.length === 0) delete merged.modifiers;
+      if (!merged.notes) delete merged.notes;
+      this.cartCustomizations.set(this.custKey(user.id, dish.id), merged);
     }
     await this.store.invalidateConfirmations(user.id, this.now());
 
@@ -653,7 +973,7 @@ export class CommerceService {
     return { ...view, policy_checks: receipts };
   }
 
-  async updateCartItem(user: User, dishId: string, quantity: number, customizations?: DishCustomization) {
+  async updateCartItem(user: AuthenticatedUser, dishId: string, quantity: number, customizations?: DishCustomization) {
     const id = dishId.trim();
     if (!Number.isInteger(quantity) || quantity < 0 || quantity > MAX_QTY_PER_ITEM) {
       throw new AppError({
@@ -672,12 +992,30 @@ export class CommerceService {
     } else {
       await this.store.setCartItem(user.id, cart.restaurant_id!, id, quantity);
       if (customizations) {
-        const cleanCust = sanitizeCustomization(customizations);
+        const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
+        const cleanCust = sanitizeCustomization(customizations, user.allergens, (code, reason) => {
+          this.recordAuditEvent(user.id, {
+            channel,
+            action: 'update_cart_item',
+            required_scope: 'cart:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code,
+            reason,
+          });
+        });
         const key = this.custKey(user.id, id);
-        this.cartCustomizations.set(key, {
+        const merged: DishCustomization = {
           ...this.cartCustomizations.get(key),
           ...cleanCust,
-        });
+        };
+        if (merged.modifiers && merged.modifiers.length === 0) delete merged.modifiers;
+        if (!merged.notes) delete merged.notes;
+        if (Object.keys(merged).length === 0) {
+          this.cartCustomizations.delete(key);
+        } else {
+          this.cartCustomizations.set(key, merged);
+        }
       }
     }
     await this.store.invalidateConfirmations(user.id, this.now());
@@ -702,7 +1040,7 @@ export class CommerceService {
     return this.viewCart(user);
   }
 
-  async reorder(user: User, orderId: string, opts?: { replace_cart?: boolean; skip_unavailable?: boolean }) {
+  async reorder(user: AuthenticatedUser, orderId: string, opts?: { replace_cart?: boolean; skip_unavailable?: boolean }) {
     const pastOrder = await this.trackOrder(user, orderId);
     if (opts?.replace_cart !== false) {
       await this.clearCart(user);
@@ -713,7 +1051,15 @@ export class CommerceService {
 
     for (const item of pastOrder.items) {
       try {
-        await this.addToCart(user, item.dish_id, item.quantity);
+        const cust: DishCustomization | undefined =
+          item.spice_override !== undefined || item.modifiers?.length || item.notes
+            ? {
+                ...(item.spice_override !== undefined ? { spice_override: item.spice_override } : {}),
+                ...(item.modifiers?.length ? { modifiers: item.modifiers } : {}),
+                ...(item.notes ? { notes: item.notes } : {}),
+              }
+            : undefined;
+        await this.addToCart(user, item.dish_id, item.quantity, cust);
         added.push({ dish_id: item.dish_id, quantity: item.quantity });
       } catch (err) {
         if (opts?.skip_unavailable === false) throw err;
@@ -738,7 +1084,7 @@ export class CommerceService {
   }
 
   async createStandingOrder(
-    user: User,
+    user: AuthenticatedUser,
     input: {
       label: string;
       day_of_week: StandingOrder['day_of_week'];
@@ -749,7 +1095,25 @@ export class CommerceService {
       max_eta?: number;
     },
   ): Promise<StandingOrder> {
+    const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
+    const existing = this.standingOrders.get(user.id) ?? [];
+    if (existing.length >= MAX_SCHEDULES_PER_USER) {
+      throw new AppError({
+        status: 400,
+        code: 'TOO_MANY_SCHEDULES',
+        message: `Maximum ${MAX_SCHEDULES_PER_USER} standing orders allowed per user.`,
+      });
+    }
     if (detectInjectionInText(input.label)) {
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'create_standing_order',
+        required_scope: 'cart:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'UNSAFE_SCHEDULE_LABEL',
+        reason: 'Standing order label rejected by safety filter.',
+      });
       throw new AppError({
         status: 400,
         code: 'UNSAFE_SCHEDULE_LABEL',
@@ -765,6 +1129,15 @@ export class CommerceService {
       });
     }
     if (input.cuisine && detectInjectionInText(input.cuisine)) {
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'create_standing_order',
+        required_scope: 'cart:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'UNSAFE_SCHEDULE_CUISINE',
+        reason: 'Standing order cuisine rejected by safety filter.',
+      });
       throw new AppError({
         status: 400,
         code: 'UNSAFE_SCHEDULE_CUISINE',
@@ -793,7 +1166,6 @@ export class CommerceService {
       last_dry_run_at: null,
       created_at: this.now().toISOString(),
     };
-    const existing = this.standingOrders.get(user.id) ?? [];
     this.standingOrders.set(user.id, [order, ...existing]);
     return order;
   }
@@ -882,7 +1254,7 @@ export class CommerceService {
     };
   }
 
-  async approveStandingOrder(user: User, scheduleId: string) {
+  async approveStandingOrder(user: AuthenticatedUser, scheduleId: string) {
     const dryRun = await this.dryRunStandingOrder(user, scheduleId);
     if (dryRun.status !== 'AWAITING_APPROVAL' || !dryRun.proposed) {
       throw new AppError({
@@ -905,7 +1277,7 @@ export class CommerceService {
     if (!cart.restaurant_id || cart.items.length === 0) {
       return {
         restaurant: null as Restaurant | null,
-        items: [] as (OrderItemSnapshot & { advisories: { code: string; message: string }[]; spice_override?: number; modifiers?: string[]; notes?: string })[],
+        items: [] as (OrderItemSnapshot & { advisories: { code: string; message: string }[] } & DishCustomization)[],
         totals: computeTotals(0),
         eta_minutes: 0,
         distance_km: 0,
@@ -927,7 +1299,7 @@ export class CommerceService {
     if (restaurant.city !== user.city) warnings.push('CROSS_CITY_DELIVERY');
     if (!isWithinOpenHoursIST(restaurant.open_hours, this.now())) warnings.push('OUTSIDE_IST_HOURS');
 
-    const items: (OrderItemSnapshot & { advisories: { code: string; message: string }[]; spice_override?: number; modifiers?: string[]; notes?: string })[] = [];
+    const items: (OrderItemSnapshot & { advisories: { code: string; message: string }[] } & DishCustomization)[] = [];
     let subtotal = 0;
     let maxPrep = 0;
 
@@ -964,9 +1336,15 @@ export class CommerceService {
       warnings.push('HIGH_VALUE_ORDER_ABOVE_2000');
     }
 
+    // Bind customizations directly into cart_hash so post-preview edits invalidate confirmation IDs.
     const cart_hash = canonicalJsonHash({
       restaurant_id: restaurant.id,
-      items: items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity, unit_price: i.unit_price })),
+      items: items.map((i) => ({
+        dish_id: i.dish_id,
+        quantity: i.quantity,
+        unit_price: i.unit_price,
+        customization: canonicalCustomizationForHash(i),
+      })),
       total: totals.total,
     });
 
@@ -1000,8 +1378,12 @@ export class CommerceService {
     };
   }
 
-  async previewOrder(user: User, opts?: { confirm_high_value?: boolean; previous_confirmation_id?: string }) {
+  async previewOrder(
+    user: AuthenticatedUser,
+    opts?: { confirm_high_value?: boolean; previous_confirmation_id?: string },
+  ) {
     const now = this.now();
+    const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
     const details = await this.buildCartDetails(user);
     if (!details.restaurant || details.items.length === 0) {
       throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cannot preview an empty cart.' });
@@ -1009,11 +1391,40 @@ export class CommerceService {
 
     const blocked = details.policy_checks.find((p) => p.status === 'BLOCKED');
     if (blocked) {
+      const code =
+        blocked.check === 'restaurant_open'
+          ? 'RESTAURANT_CLOSED'
+          : blocked.check === 'diet_policy'
+            ? 'DIET_VIOLATION'
+            : 'ALLERGEN_CONFLICT';
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'preview_order',
+        required_scope: 'order:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code,
+        reason: blocked.reason,
+      });
+      throw new AppError({ status: 422, code, message: blocked.reason!, details: { policy_checks: details.policy_checks } });
+    }
+
+    if (typeof user.maxOrderTotal === 'number' && details.totals.total > user.maxOrderTotal) {
+      const reason = `Order total ₹${details.totals.total} exceeds scoped token cap ₹${user.maxOrderTotal}.`;
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'preview_order',
+        required_scope: 'order:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'TOKEN_SPEND_CAP_EXCEEDED',
+        reason,
+      });
       throw new AppError({
-        status: 422,
-        code: blocked.check === 'restaurant_open' ? 'RESTAURANT_CLOSED' : blocked.check === 'diet_policy' ? 'DIET_VIOLATION' : 'ALLERGEN_CONFLICT',
-        message: blocked.reason!,
-        details: { policy_checks: details.policy_checks },
+        status: 403,
+        code: 'TOKEN_SPEND_CAP_EXCEEDED',
+        message: `${reason} Use your session token to approve this order.`,
+        details: { total: details.totals.total, max_order_total: user.maxOrderTotal },
       });
     }
 
@@ -1076,6 +1487,15 @@ export class CommerceService {
       created_at: now,
     });
 
+    this.recordAuditEvent(user.id, {
+      channel,
+      action: 'preview_order',
+      required_scope: 'order:write',
+      token_label: user.tokenLabel,
+      decision: 'PASS',
+      reason: `Minted stage-${stage} confirmation for ₹${details.totals.total}.`,
+    });
+
     return {
       confirmation_id: confirmationId,
       stage,
@@ -1097,11 +1517,12 @@ export class CommerceService {
   }
 
   async placeOrder(
-    user: User,
+    user: AuthenticatedUser,
     confirmationId: string,
     idempotencyKey?: string,
     paymentMeta?: PlaceOrderPaymentMeta,
   ) {
+    const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
     const trimmedConfirmationId = confirmationId.trim();
     if (!trimmedConfirmationId) {
       throw new AppError({ status: 400, code: 'CONFIRMATION_REQUIRED', message: 'confirmation_id from preview_order is required.' });
@@ -1109,6 +1530,7 @@ export class CommerceService {
     const trimmedIdempotencyKey = idempotencyKey?.trim() || undefined;
     const now = this.now();
     const newOrderId = `ORD-${randomBytes(5).toString('hex').toUpperCase()}`;
+    const snapshotCustomizations: Record<string, DishCustomization> = {};
 
     const result = await this.store.placeOrderAtomic({
       userId: user.id,
@@ -1120,14 +1542,40 @@ export class CommerceService {
       newOrderId,
       now,
       validateSnapshot: ({ user: u, cart, restaurant, dishesById, confirmation }) => {
+        for (const k of Object.keys(snapshotCustomizations)) delete snapshotCustomizations[k];
+
         if (confirmation.used_at) {
+          this.recordAuditEvent(u.id, {
+            channel,
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'CONFIRMATION_ALREADY_USED',
+            reason: 'Rejected reused confirmation_id.',
+          });
           throw new AppError({ status: 409, code: 'CONFIRMATION_ALREADY_USED', message: 'Confirmation ID has already been used.' });
         }
         if (confirmation.expires_at.getTime() <= now.getTime()) {
+          this.recordAuditEvent(u.id, {
+            channel,
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'CONFIRMATION_EXPIRED',
+            reason: 'Rejected expired confirmation_id.',
+          });
           throw new AppError({ status: 409, code: 'CONFIRMATION_EXPIRED', message: 'Confirmation ID has expired. Call preview_order again.' });
         }
 
         const items: OrderItemSnapshot[] = [];
+        const hashItems: Array<{
+          dish_id: string;
+          quantity: number;
+          unit_price: number;
+          customization: ReturnType<typeof canonicalCustomizationForHash>;
+        }> = [];
         let subtotal = 0;
         let maxPrep = 0;
 
@@ -1144,12 +1592,33 @@ export class CommerceService {
           const checks = this.evaluateDishSafety(u, restaurant, d);
           const blocked = checks.find((p) => p.status === 'BLOCKED');
           if (blocked) {
-            throw new AppError({
-              status: 422,
-              code: blocked.check === 'restaurant_open' ? 'RESTAURANT_CLOSED' : blocked.check === 'diet_policy' ? 'DIET_VIOLATION' : 'ALLERGEN_CONFLICT',
-              message: blocked.reason!,
+            const code =
+              blocked.check === 'restaurant_open'
+                ? 'RESTAURANT_CLOSED'
+                : blocked.check === 'diet_policy'
+                  ? 'DIET_VIOLATION'
+                  : 'ALLERGEN_CONFLICT';
+            this.recordAuditEvent(u.id, {
+              channel,
+              action: 'place_order',
+              required_scope: 'order:write',
+              token_label: user.tokenLabel,
+              decision: 'BLOCKED',
+              code,
+              reason: blocked.reason,
             });
+            throw new AppError({ status: 422, code, message: blocked.reason! });
           }
+
+          const cust = this.cartCustomizations.get(this.custKey(u.id, d.id));
+          if (cust && (cust.spice_override !== undefined || cust.modifiers?.length || cust.notes)) {
+            snapshotCustomizations[d.id] = {
+              ...(cust.spice_override !== undefined ? { spice_override: cust.spice_override } : {}),
+              ...(cust.modifiers?.length ? { modifiers: [...cust.modifiers] } : {}),
+              ...(cust.notes ? { notes: cust.notes } : {}),
+            };
+          }
+
           subtotal += d.price * ci.quantity;
           maxPrep = Math.max(maxPrep, d.prep_minutes);
           items.push({
@@ -1163,12 +1632,37 @@ export class CommerceService {
             line_total: d.price * ci.quantity,
             prep_minutes: d.prep_minutes,
           });
+          hashItems.push({
+            dish_id: d.id,
+            quantity: ci.quantity,
+            unit_price: d.price,
+            customization: canonicalCustomizationForHash(cust),
+          });
         }
 
         const totals = computeTotals(subtotal);
+        if (typeof user.maxOrderTotal === 'number' && totals.total > user.maxOrderTotal) {
+          const reason = `Order total ₹${totals.total} exceeds scoped token cap ₹${user.maxOrderTotal}.`;
+          this.recordAuditEvent(u.id, {
+            channel,
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'TOKEN_SPEND_CAP_EXCEEDED',
+            reason,
+          });
+          throw new AppError({
+            status: 403,
+            code: 'TOKEN_SPEND_CAP_EXCEEDED',
+            message: `${reason} Use your session token to approve this order.`,
+            details: { total: totals.total, max_order_total: user.maxOrderTotal },
+          });
+        }
+
         const currentCartHash = canonicalJsonHash({
           restaurant_id: restaurant.id,
-          items: items.map((i) => ({ dish_id: i.dish_id, quantity: i.quantity, unit_price: i.unit_price })),
+          items: hashItems,
           total: totals.total,
         });
         const currentAddrHash = canonicalJsonHash({ address: u.address, lat: u.lat, lng: u.lng });
@@ -1178,14 +1672,32 @@ export class CommerceService {
           confirmation.address_hash !== currentAddrHash ||
           confirmation.computed_total !== totals.total
         ) {
+          this.recordAuditEvent(u.id, {
+            channel,
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'CONFIRMATION_STALE',
+            reason: 'Cart, customizations, or address changed after preview_order.',
+          });
           throw new AppError({
             status: 409,
             code: 'CONFIRMATION_STALE',
-            message: 'Cart or delivery address changed since preview_order. Call preview_order again.',
+            message: 'Cart, customizations, or delivery address changed since preview_order. Call preview_order again.',
           });
         }
 
         if (totals.total > HIGH_VALUE_THRESHOLD && (confirmation.stage < 2 || !confirmation.parent_confirmation_id)) {
+          this.recordAuditEvent(u.id, {
+            channel,
+            action: 'place_order',
+            required_scope: 'order:write',
+            token_label: user.tokenLabel,
+            decision: 'BLOCKED',
+            code: 'RECONFIRMATION_REQUIRED',
+            reason: `Blocked high-value order ₹${totals.total} missing stage-2 confirmation.`,
+          });
           throw new AppError({
             status: 422,
             code: 'RECONFIRMATION_REQUIRED',
@@ -1199,18 +1711,44 @@ export class CommerceService {
       },
     });
 
-    const prefix = `${user.id}:`;
-    for (const k of this.cartCustomizations.keys()) {
-      if (k.startsWith(prefix)) this.cartCustomizations.delete(k);
+    if (!result.replayed) {
+      this.saveOrderCustomizations(result.order.id, snapshotCustomizations);
+      const prefix = `${user.id}:`;
+      for (const k of this.cartCustomizations.keys()) {
+        if (k.startsWith(prefix)) this.cartCustomizations.delete(k);
+      }
     }
+
+    this.recordAuditEvent(user.id, {
+      channel,
+      action: 'place_order',
+      required_scope: 'order:write',
+      token_label: user.tokenLabel,
+      decision: 'PASS',
+      reason: result.replayed
+        ? `Idempotent replay returned existing order ${result.order.id}.`
+        : `Placed order ${result.order.id} (₹${result.order.total}).`,
+    });
 
     return { ...this.presentOrder(result.order), replayed: result.replayed };
   }
 
   private presentOrder(o: OrderRecord) {
     const liveStatus = deriveOrderStatus(o.placed_at, o.status, this.opts.orderStepSeconds, this.now());
+    const savedCust = this.orderCustomizations.get(o.id);
+    const items: Array<OrderItemSnapshot & DishCustomization> = o.items.map((item) => {
+      const c = savedCust?.[item.dish_id];
+      if (!c) return item;
+      return {
+        ...item,
+        ...(c.spice_override !== undefined ? { spice_override: c.spice_override } : {}),
+        ...(c.modifiers?.length ? { modifiers: c.modifiers } : {}),
+        ...(c.notes ? { notes: c.notes } : {}),
+      };
+    });
     return {
       ...o,
+      items,
       status: liveStatus,
       cancellable: canCancelOrder(liveStatus),
       placed_at: o.placed_at.toISOString(),
@@ -1235,12 +1773,22 @@ export class CommerceService {
     return this.presentOrder(o);
   }
 
-  async cancelOrder(user: User, orderId: string) {
+  async cancelOrder(user: AuthenticatedUser, orderId: string) {
+    const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
     const id = orderId.trim();
     const o = await this.store.getOrderById(id, user.id);
     if (!o) throw new AppError({ status: 404, code: 'ORDER_NOT_FOUND', message: `Order ${id} not found.` });
     const liveStatus = deriveOrderStatus(o.placed_at, o.status, this.opts.orderStepSeconds, this.now());
     if (!canCancelOrder(liveStatus)) {
+      this.recordAuditEvent(user.id, {
+        channel,
+        action: 'cancel_order',
+        required_scope: 'order:write',
+        token_label: user.tokenLabel,
+        decision: 'BLOCKED',
+        code: 'ORDER_NOT_CANCELLABLE',
+        reason: `Blocked cancel on ${id} in status ${liveStatus}.`,
+      });
       throw new AppError({
         status: 409,
         code: 'ORDER_NOT_CANCELLABLE',
@@ -1249,6 +1797,14 @@ export class CommerceService {
       });
     }
     const updated = await this.store.updateOrderStatus(id, user.id, 'CANCELLED', this.now());
+    this.recordAuditEvent(user.id, {
+      channel,
+      action: 'cancel_order',
+      required_scope: 'order:write',
+      token_label: user.tokenLabel,
+      decision: 'PASS',
+      reason: `Cancelled order ${id}.`,
+    });
     return this.presentOrder(updated!);
   }
 
@@ -1265,16 +1821,26 @@ export class CommerceService {
 
   async setPreference(user: User, key: string, value: string) {
     const k = key.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 40);
-    const v = sanitizeUntrustedText(value).slice(0, 120);
-    if (!k || !v) {
+    if (!k || !value?.trim()) {
       throw new AppError({ status: 400, code: 'INVALID_PREFERENCE', message: 'Preference key and value are required.' });
     }
-    if (detectInjectionInText(v)) {
+    if (detectInjectionInText(value)) {
+      this.recordAuditEvent(user.id, {
+        channel: 'SYSTEM',
+        action: 'set_preference',
+        decision: 'BLOCKED',
+        code: 'INVALID_PREFERENCE',
+        reason: `Preference "${k}" rejected by injection filter.`,
+      });
       throw new AppError({
         status: 400,
         code: 'INVALID_PREFERENCE',
         message: 'Preference value rejected by safety filter.',
       });
+    }
+    const v = sanitizeUntrustedText(value).slice(0, 120);
+    if (!v) {
+      throw new AppError({ status: 400, code: 'INVALID_PREFERENCE', message: 'Preference key and value are required.' });
     }
     const saved = await this.store.setPreference(user.id, k, v, this.now());
     return { key: saved.key, value: saved.value, updated_at: saved.updated_at.toISOString() };

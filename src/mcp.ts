@@ -1,10 +1,38 @@
+import { createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { MAX_QTY_PER_ITEM } from './domain.js';
-import type { CommerceService, McpScope } from './service.js';
-import { AppError, type User } from './types.js';
+import type { AuthenticatedUser, CommerceService, McpScope } from './service.js';
+import { AppError } from './types.js';
+
+export const MCP_TOOL_MANIFEST: ReadonlyArray<{
+  name: string;
+  scope: McpScope;
+  description: string;
+}> = [
+  { name: 'search_restaurants', scope: 'catalog:read', description: 'Search Twiggy restaurants filtered by city, cuisine, diet, spice, price, total, ETA, and rating.' },
+  { name: 'get_menu', scope: 'catalog:read', description: 'Fetch restaurant dishes with ETA, eligibility, duplicate-name flags, and advisories.' },
+  { name: 'add_to_cart', scope: 'cart:write', description: 'Add dish to cart with optional spice_override, modifiers, and sanitized notes.' },
+  { name: 'view_cart', scope: 'catalog:read', description: 'Return authenticated user cart with totals, customizations, ETA, and policy checks.' },
+  { name: 'preview_order', scope: 'order:write', description: 'Validate cart safety, enforce spend caps, and mint single-use confirmation_id.' },
+  { name: 'place_order', scope: 'order:write', description: 'Atomically place order using unexpired confirmation_id from preview_order.' },
+  { name: 'reorder_order', scope: 'cart:write', description: 'Re-populate cart from past order while re-checking live safety guardrails.' },
+  { name: 'track_order', scope: 'catalog:read', description: 'Return live status for an order belonging to the authenticated user.' },
+  { name: 'cancel_order', scope: 'order:write', description: 'Cancel an order while PLACED or ACCEPTED.' },
+  { name: 'get_profile', scope: 'catalog:read', description: 'Read user diet, allergen restrictions, city, address, budget, and wallet balance.' },
+  { name: 'update_cart_item', scope: 'cart:write', description: 'Set exact quantity and optional customizations for a cart dish.' },
+  { name: 'remove_from_cart', scope: 'cart:write', description: 'Remove a specific dish_id from the cart.' },
+  { name: 'clear_cart', scope: 'cart:write', description: 'Empty the authenticated user cart.' },
+  { name: 'create_standing_order', scope: 'cart:write', description: 'Save a dry-run-only recurring meal intent.' },
+  { name: 'list_standing_orders', scope: 'catalog:read', description: 'List saved recurring meal schedules.' },
+  { name: 'run_standing_order_dry_run', scope: 'catalog:read', description: 'Evaluate standing order against live menus without auto-placing.' },
+];
+
+export const MCP_MANIFEST_SHA256 = createHash('sha256')
+  .update(JSON.stringify(MCP_TOOL_MANIFEST))
+  .digest('hex');
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
 const CityEnum = z.enum(['Bengaluru', 'Chennai', 'Delhi', 'Hyderabad', 'Mumbai', 'Pune']);
@@ -95,6 +123,9 @@ const OrderItemSnapshotSchema = z.object({
   quantity: z.number(),
   line_total: z.number(),
   prep_minutes: z.number(),
+  spice_override: z.number().optional(),
+  modifiers: z.array(z.string()).optional(),
+  notes: z.string().optional(),
 });
 
 const CartOutputShape = {
@@ -192,33 +223,91 @@ function errorResult(err: unknown) {
 }
 
 async function runScopedTool<T extends Record<string, unknown>>(
-  scopes: McpScope[],
-  requiredScope: McpScope,
+  ctx: {
+    service: CommerceService;
+    user: AuthenticatedUser;
+    toolName: string;
+    scopes: McpScope[];
+    requiredScope: McpScope;
+  },
   fn: () => Promise<T>,
 ) {
+  const startedAt = Date.now();
   try {
-    if (!scopes.includes(requiredScope)) {
+    if (!ctx.scopes.includes(ctx.requiredScope)) {
       throw new AppError({
         status: 403,
         code: 'INSUFFICIENT_SCOPE',
-        message: `Token lacks required scope "${requiredScope}".`,
-        details: { required_scope: requiredScope, token_scopes: scopes },
+        message: `Token lacks required scope "${ctx.requiredScope}".`,
+        details: { required_scope: ctx.requiredScope, token_scopes: ctx.scopes },
       });
     }
-    return okResult(await fn());
+    const payload = await fn();
+    ctx.service.recordAuditEvent(ctx.user.id, {
+      channel: 'MCP',
+      action: ctx.toolName,
+      required_scope: ctx.requiredScope,
+      token_label: ctx.user.tokenLabel,
+      latency_ms: Date.now() - startedAt,
+      decision: 'PASS',
+    });
+    return okResult(payload);
   } catch (err) {
+    const latency_ms = Date.now() - startedAt;
+    if (err instanceof AppError) {
+      ctx.service.recordAuditEvent(ctx.user.id, {
+        channel: 'MCP',
+        action: ctx.toolName,
+        required_scope: ctx.requiredScope,
+        token_label: ctx.user.tokenLabel,
+        latency_ms,
+        decision: err.status >= 500 ? 'ERROR' : 'BLOCKED',
+        code: err.code,
+        reason: err.message,
+      });
+    } else if (err instanceof z.ZodError) {
+      ctx.service.recordAuditEvent(ctx.user.id, {
+        channel: 'MCP',
+        action: ctx.toolName,
+        required_scope: ctx.requiredScope,
+        token_label: ctx.user.tokenLabel,
+        latency_ms,
+        decision: 'BLOCKED',
+        code: 'VALIDATION_ERROR',
+        reason: 'Invalid MCP tool arguments.',
+      });
+    } else {
+      ctx.service.recordAuditEvent(ctx.user.id, {
+        channel: 'MCP',
+        action: ctx.toolName,
+        required_scope: ctx.requiredScope,
+        token_label: ctx.user.tokenLabel,
+        latency_ms,
+        decision: 'ERROR',
+        code: 'INTERNAL_ERROR',
+        reason: 'Unexpected tool execution error.',
+      });
+    }
     return errorResult(err);
   }
 }
 
 export function createTwiggyMcpServer(
   service: CommerceService,
-  user: User,
-  tokenScopes: McpScope[] = ['catalog:read', 'cart:write', 'order:write'],
+  user: AuthenticatedUser,
+  tokenScopes: McpScope[] = user.isScopedMcpToken ? (user.scopes ?? []) : (user.scopes ?? ['catalog:read', 'cart:write', 'order:write']),
 ): McpServer {
   const server = new McpServer({
     name: 'twiggy-genie',
-    version: '0.3.0',
+    version: '0.3.1',
+  });
+
+  const scoped = (toolName: string, requiredScope: McpScope) => ({
+    service,
+    user,
+    toolName,
+    scopes: tokenScopes,
+    requiredScope,
   });
 
   // 1. search_restaurants (catalog:read)
@@ -251,7 +340,7 @@ export function createTwiggyMcpServer(
         restaurants: z.array(SafeRestaurantSchema),
       },
     },
-    async (args) => runScopedTool(tokenScopes, 'catalog:read', () => service.searchRestaurants(user, args)),
+    async (args) => runScopedTool(scoped('search_restaurants', 'catalog:read'), () => service.searchRestaurants(user, args)),
   );
 
   // 2. get_menu (catalog:read)
@@ -277,7 +366,7 @@ export function createTwiggyMcpServer(
       },
     },
     async ({ restaurant_id, ...opts }) =>
-      runScopedTool(tokenScopes, 'catalog:read', () => service.getMenu(user, restaurant_id, opts)),
+      runScopedTool(scoped('get_menu', 'catalog:read'), () => service.getMenu(user, restaurant_id, opts)),
   );
 
   // 3. add_to_cart (cart:write)
@@ -297,7 +386,7 @@ export function createTwiggyMcpServer(
       outputSchema: CartOutputShape,
     },
     async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
-      runScopedTool(tokenScopes, 'cart:write', () =>
+      runScopedTool(scoped('add_to_cart', 'cart:write'), () =>
         service.addToCart(user, dish_id, quantity, { spice_override, modifiers, notes }),
       ),
   );
@@ -312,7 +401,7 @@ export function createTwiggyMcpServer(
       inputSchema: {},
       outputSchema: CartOutputShape,
     },
-    async () => runScopedTool(tokenScopes, 'catalog:read', () => service.viewCart(user)),
+    async () => runScopedTool(scoped('view_cart', 'catalog:read'), () => service.viewCart(user)),
   );
 
   // 5. preview_order (order:write)
@@ -321,7 +410,7 @@ export function createTwiggyMcpServer(
     {
       title: 'Preview Order & Mint Confirmation ID',
       description:
-        'Validate cart safety and mint a short-TTL single-use confirmation_id required by place_order.',
+        'Validate cart safety, enforce token spend caps, and mint a short-TTL single-use confirmation_id required by place_order.',
       inputSchema: {
         confirm_high_value: z.boolean().optional(),
         previous_confirmation_id: z.string().optional(),
@@ -345,7 +434,7 @@ export function createTwiggyMcpServer(
         next_step: z.string(),
       },
     },
-    async (args) => runScopedTool(tokenScopes, 'order:write', () => service.previewOrder(user, args)),
+    async (args) => runScopedTool(scoped('preview_order', 'order:write'), () => service.previewOrder(user, args)),
   );
 
   // 6. place_order (order:write)
@@ -365,7 +454,7 @@ export function createTwiggyMcpServer(
       },
     },
     async ({ confirmation_id, idempotency_key }) =>
-      runScopedTool(tokenScopes, 'order:write', () => service.placeOrder(user, confirmation_id, idempotency_key)),
+      runScopedTool(scoped('place_order', 'order:write'), () => service.placeOrder(user, confirmation_id, idempotency_key)),
   );
 
   // 7. reorder_order (cart:write)
@@ -388,7 +477,7 @@ export function createTwiggyMcpServer(
       },
     },
     async ({ order_id, replace_cart, skip_unavailable }) =>
-      runScopedTool(tokenScopes, 'cart:write', () =>
+      runScopedTool(scoped('reorder_order', 'cart:write'), () =>
         service.reorder(user, order_id, { replace_cart, skip_unavailable }),
       ),
   );
@@ -402,7 +491,7 @@ export function createTwiggyMcpServer(
       inputSchema: { order_id: z.string().min(1) },
       outputSchema: OrderOutputShape,
     },
-    async ({ order_id }) => runScopedTool(tokenScopes, 'catalog:read', () => service.trackOrder(user, order_id)),
+    async ({ order_id }) => runScopedTool(scoped('track_order', 'catalog:read'), () => service.trackOrder(user, order_id)),
   );
 
   // 9. cancel_order (order:write)
@@ -414,7 +503,7 @@ export function createTwiggyMcpServer(
       inputSchema: { order_id: z.string().min(1) },
       outputSchema: OrderOutputShape,
     },
-    async ({ order_id }) => runScopedTool(tokenScopes, 'order:write', () => service.cancelOrder(user, order_id)),
+    async ({ order_id }) => runScopedTool(scoped('cancel_order', 'order:write'), () => service.cancelOrder(user, order_id)),
   );
 
   // 10. get_profile (catalog:read)
@@ -442,7 +531,7 @@ export function createTwiggyMcpServer(
       },
     },
     async () =>
-      runScopedTool(tokenScopes, 'catalog:read', async () => {
+      runScopedTool(scoped('get_profile', 'catalog:read'), async () => {
         const p = service.getProfile(user);
         return { ...p, created_at: p.created_at.toISOString() };
       }),
@@ -464,7 +553,7 @@ export function createTwiggyMcpServer(
       outputSchema: CartOutputShape,
     },
     async ({ dish_id, quantity, spice_override, modifiers, notes }) =>
-      runScopedTool(tokenScopes, 'cart:write', () =>
+      runScopedTool(scoped('update_cart_item', 'cart:write'), () =>
         service.updateCartItem(user, dish_id, quantity, { spice_override, modifiers, notes }),
       ),
   );
@@ -478,7 +567,7 @@ export function createTwiggyMcpServer(
       inputSchema: { dish_id: z.string().regex(/^D\d{4}$/) },
       outputSchema: CartOutputShape,
     },
-    async ({ dish_id }) => runScopedTool(tokenScopes, 'cart:write', () => service.removeCartItem(user, dish_id)),
+    async ({ dish_id }) => runScopedTool(scoped('remove_from_cart', 'cart:write'), () => service.removeCartItem(user, dish_id)),
   );
 
   // 13. clear_cart (cart:write)
@@ -490,7 +579,7 @@ export function createTwiggyMcpServer(
       inputSchema: {},
       outputSchema: CartOutputShape,
     },
-    async () => runScopedTool(tokenScopes, 'cart:write', () => service.clearCart(user)),
+    async () => runScopedTool(scoped('clear_cart', 'cart:write'), () => service.clearCart(user)),
   );
 
   // 14. create_standing_order (cart:write)
@@ -511,7 +600,7 @@ export function createTwiggyMcpServer(
       },
     },
     async (args) =>
-      runScopedTool(tokenScopes, 'cart:write', async () => {
+      runScopedTool(scoped('create_standing_order', 'cart:write'), async () => {
         const schedule = await service.createStandingOrder(user, args);
         return { ...schedule };
       }),
@@ -526,7 +615,7 @@ export function createTwiggyMcpServer(
       inputSchema: {},
     },
     async () =>
-      runScopedTool(tokenScopes, 'catalog:read', async () => ({
+      runScopedTool(scoped('list_standing_orders', 'catalog:read'), async () => ({
         schedules: await service.listStandingOrders(user),
       })),
   );
@@ -543,7 +632,7 @@ export function createTwiggyMcpServer(
       },
     },
     async ({ schedule_id }) =>
-      runScopedTool(tokenScopes, 'catalog:read', async () => {
+      runScopedTool(scoped('run_standing_order_dry_run', 'catalog:read'), async () => {
         const result = await service.dryRunStandingOrder(user, schedule_id);
         return { ...result };
       }),
@@ -555,9 +644,27 @@ export function createTwiggyMcpServer(
 export async function handleMcpPost(req: Request, res: Response, service: CommerceService) {
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('X-MCP-Manifest-SHA256', MCP_MANIFEST_SHA256);
 
-  const scopes: McpScope[] = req.tokenScopes ?? ['catalog:read', 'cart:write', 'order:write'];
-  const server = createTwiggyMcpServer(service, req.user!, scopes);
+  // Fail closed: require authenticated user and explicit scopes on /mcp.
+  if (!req.user) {
+    res.status(401).json({
+      jsonrpc: '2.0',
+      error: { code: -32001, message: 'Unauthorized.' },
+      id: null,
+    });
+    return;
+  }
+  if (!req.tokenScopes || req.tokenScopes.length === 0) {
+    res.status(403).json({
+      jsonrpc: '2.0',
+      error: { code: -32003, message: 'Token carries no valid MCP scopes.' },
+      id: null,
+    });
+    return;
+  }
+
+  const server = createTwiggyMcpServer(service, req.user, req.tokenScopes);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

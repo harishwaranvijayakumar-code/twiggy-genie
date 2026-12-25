@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Check, Copy, Loader2, Lock, X } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, isInsufficientBalanceError } from '../lib/api';
 
-type PayMethod = 'upi' | 'card' | 'wallet' | 'cod';
+type PayMethod = 'wallet' | 'cod' | 'upi' | 'card';
 type Stage = 'select' | 'otp' | 'processing' | 'success' | 'error';
 
 interface TwiggyPayModalProps {
@@ -11,16 +11,18 @@ interface TwiggyPayModalProps {
   confirmationId: string;
   amount: number;
   merchantName?: string;
+  walletBalance?: number;
+  onWalletUpdated?: (nextBalance: number) => void;
   onClose: () => void;
   onPaid: (confirmationId: string, paymentIntent: any) => void;
 }
 
 const DEMO_WALLET_BALANCE = 2500;
 const METHODS: Array<{ id: PayMethod; label: string }> = [
-  { id: 'upi', label: 'UPI' },
-  { id: 'card', label: 'Card' },
   { id: 'wallet', label: 'Balance' },
   { id: 'cod', label: 'Cash' },
+  { id: 'upi', label: 'UPI' },
+  { id: 'card', label: 'Card' },
 ];
 const UPI_HANDLES = ['@okicici', '@ybl', '@paytm', '@axl'];
 
@@ -102,7 +104,6 @@ function buildQrModules(seedText: string): boolean[][] {
   for (let r = 0; r < size; r++) {
     for (let c = 0; c < size; c++) {
       if (reserved[r][c]) continue;
-      // Leave quiet center pocket for ₹ emblem
       if (r >= 8 && r <= 12 && c >= 8 && c <= 12) continue;
       grid[r][c] = nextBit();
     }
@@ -146,12 +147,23 @@ export function TwiggyPayModal({
   confirmationId,
   amount,
   merchantName = 'Twiggy Genie',
+  walletBalance,
+  onWalletUpdated,
   onClose,
   onPaid,
 }: TwiggyPayModalProps) {
+  const activeBalance =
+    typeof walletBalance === 'number' && Number.isFinite(walletBalance)
+      ? walletBalance
+      : DEMO_WALLET_BALANCE;
+  const balanceRef = useRef(activeBalance);
+  balanceRef.current = activeBalance;
+
   const [intent, setIntent] = useState<any | null>(null);
   const [intentErr, setIntentErr] = useState(false);
-  const [method, setMethod] = useState<PayMethod>('upi');
+  const [method, setMethod] = useState<PayMethod>('wallet');
+  const [fallbackNote, setFallbackNote] = useState<string | null>(null);
+  const [settledBalance, setSettledBalance] = useState<number | null>(null);
   const [stage, setStage] = useState<Stage>('select');
   const [upiMode, setUpiMode] = useState<'id' | 'qr'>('id');
 
@@ -219,9 +231,23 @@ export function TwiggyPayModal({
       clearTimers();
       return;
     }
+
+    // Default to Twiggy Wallet; automatically fall back to Cash on Delivery when short
+    const currentBal = balanceRef.current;
+    if (currentBal >= amount) {
+      setMethod('wallet');
+      setFallbackNote(null);
+    } else {
+      setMethod('cod');
+      setFallbackNote(
+        `Balance (${formatInr(currentBal)}) is short by ${formatInr(amount - currentBal)} — Cash on delivery selected.`,
+      );
+    }
+
     setStage('select');
     setErrorMsg('');
     setPaidIntent(null);
+    setSettledBalance(null);
     setQrScanning(false);
     setCardFlipped(false);
     setProcStep(0);
@@ -303,26 +329,61 @@ export function TwiggyPayModal({
     onPaid(confirmationId, res);
   };
 
-  const executePayment = async (payload: {
-    method: PayMethod;
-    upi_id?: string;
-    otp?: string;
-    card_last4?: string;
-  }) => {
+  const executePayment = async (
+    payload: {
+      method: PayMethod;
+      upi_id?: string;
+      otp?: string;
+      card_last4?: string;
+    },
+    reasonNote?: string,
+  ) => {
     if (!intent?.id) {
       setErrorMsg('Session is still preparing. Try again in a moment.');
       return;
     }
     clearTimers();
     setErrorMsg('');
+    if (reasonNote) setFallbackNote(reasonNote);
     setStage('processing');
     setProcStep(1);
 
     try {
-      const apiPromise = api.confirmPayment(token, intent.id, payload);
+      const apiResultPromise = api.confirmPayment(token, intent.id, payload).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+
       await new Promise((r) => schedule(() => r(null), 380));
       setProcStep(2);
-      const res = await apiPromise;
+
+      const firstAttempt = await apiResultPromise;
+      let res: any;
+      let usedMethod: PayMethod = payload.method;
+
+      if (firstAttempt.ok) {
+        res = firstAttempt.value;
+      } else if (payload.method === 'wallet' && isInsufficientBalanceError(firstAttempt.error)) {
+        // Race-condition safety: auto-fallback to Cash on delivery if server rejects low balance
+        usedMethod = 'cod';
+        setMethod('cod');
+        setFallbackNote('Insufficient Twiggy Balance — completed via Cash on delivery.');
+        const codRes = await api.confirmPayment(token, intent.id, { method: 'cod' });
+        res = { ...codRes, fallback_from: 'wallet' };
+      } else {
+        throw firstAttempt.error;
+      }
+
+      if (usedMethod === 'wallet') {
+        const serverBal = res?.wallet_balance_after ?? res?.wallet_balance;
+        const nextBal =
+          typeof serverBal === 'number' && Number.isFinite(serverBal)
+            ? serverBal
+            : Math.max(0, balanceRef.current - amount);
+        setSettledBalance(nextBal);
+        onWalletUpdated?.(nextBal);
+      }
+
       await new Promise((r) => schedule(() => r(null), 380));
       setProcStep(3);
       await new Promise((r) => schedule(() => r(null), 300));
@@ -369,8 +430,10 @@ export function TwiggyPayModal({
       return;
     }
     if (method === 'wallet') {
-      if (amount > DEMO_WALLET_BALANCE) {
-        setErrorMsg('Insufficient Twiggy Balance.');
+      if (amount > activeBalance) {
+        const reason = `Balance (${formatInr(activeBalance)}) is short by ${formatInr(amount - activeBalance)} — switched to Cash on delivery.`;
+        setMethod('cod');
+        executePayment({ method: 'cod' }, reason);
         return;
       }
       executePayment({ method: 'wallet' });
@@ -419,9 +482,9 @@ export function TwiggyPayModal({
     setUpiId(`${prefix}${handle}`);
   };
 
-  const balanceAfter = Math.max(0, DEMO_WALLET_BALANCE - amount);
-  const insufficient = amount > DEMO_WALLET_BALANCE;
-  const usedPct = Math.min(100, Math.round((amount / DEMO_WALLET_BALANCE) * 100));
+  const balanceAfter = Math.max(0, activeBalance - amount);
+  const insufficient = amount > activeBalance;
+  const usedPct = Math.min(100, activeBalance > 0 ? Math.round((amount / activeBalance) * 100) : 100);
   const sig = paidIntent?.hmac_signature ?? paidIntent?.signature ?? paidIntent?.receipt_signature ?? null;
 
   const methodSummaryLabel = () => {
@@ -442,14 +505,16 @@ export function TwiggyPayModal({
   const primaryCtaLabel = !intent
     ? 'Preparing…'
     : method === 'cod'
-      ? 'Confirm order'
-      : method === 'card'
-        ? `Continue · ${formattedAmount}`
-        : method === 'upi' && upiMode === 'qr'
-          ? qrScanning
-            ? 'Approval received…'
-            : 'Simulate QR scan'
-          : `Pay ${formattedAmount}`;
+      ? 'Confirm order (Cash on delivery)'
+      : method === 'wallet' && insufficient
+        ? 'Pay via Cash on delivery'
+        : method === 'card'
+          ? `Continue · ${formattedAmount}`
+          : method === 'upi' && upiMode === 'qr'
+            ? qrScanning
+              ? 'Approval received…'
+              : 'Simulate QR scan'
+            : `Pay ${formattedAmount}`;
 
   return (
     <div
@@ -662,6 +727,15 @@ export function TwiggyPayModal({
           min-width: 0;
           width: 100%;
           animation: tgpSlide 200ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .tgp-note {
+          margin-top: 12px;
+          padding: 9px 11px;
+          border-radius: 8px;
+          background: color-mix(in srgb, var(--ink, #141210) 5%, transparent);
+          font-size: 0.78rem;
+          line-height: 1.45;
+          color: color-mix(in srgb, var(--ink, #141210) 78%, transparent);
         }
         .tgp-label-row {
           display: flex;
@@ -1044,14 +1118,14 @@ export function TwiggyPayModal({
                 <span className="tgp-meta-val">{shortRef}</span>
               </div>
               <div className="tgp-meta-row">
+                <span className="tgp-meta-key">Default</span>
+                <span className="tgp-meta-val">{insufficient ? 'COD fallback' : 'Twiggy Balance'}</span>
+              </div>
+              <div className="tgp-meta-row">
                 <span className="tgp-meta-key">Session</span>
                 <span className="tgp-meta-val">
                   {stage === 'success' ? 'Settled' : `${mm}:${ss}`}
                 </span>
-              </div>
-              <div className="tgp-meta-row">
-                <span className="tgp-meta-key">Mode</span>
-                <span className="tgp-meta-val">Demo sandbox</span>
               </div>
             </div>
           </div>
@@ -1116,6 +1190,57 @@ export function TwiggyPayModal({
               </div>
 
               <div className="tgp-panel" key={method}>
+                {/* Wallet Balance (default) */}
+                {method === 'wallet' && (
+                  <div style={{ paddingTop: 4 }}>
+                    <div className="tgp-balance-row">
+                      <span style={{ opacity: 0.62 }}>Available balance</span>
+                      <span style={{ fontWeight: 600 }}>{formatInr(activeBalance)}</span>
+                    </div>
+                    <div className="tgp-balance-row">
+                      <span style={{ opacity: 0.62 }}>This order</span>
+                      <span>−{formattedAmount}</span>
+                    </div>
+                    <div className="tgp-balance-row" style={{ borderBottom: 'none', paddingTop: 12 }}>
+                      <span style={{ fontWeight: 600 }}>Remaining</span>
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color: insufficient ? '#b91c1c' : undefined,
+                        }}
+                      >
+                        {insufficient
+                          ? `Short by ${formatInr(amount - activeBalance)}`
+                          : formatInr(balanceAfter)}
+                      </span>
+                    </div>
+                    <div className="tgp-meter" aria-hidden="true">
+                      <div
+                        className="tgp-meter-fill"
+                        style={{
+                          width: `${usedPct}%`,
+                          background: insufficient ? '#b91c1c' : undefined,
+                        }}
+                      />
+                    </div>
+                    {insufficient && (
+                      <div className="tgp-note">
+                        Insufficient Twiggy Balance — clicking below will place this order with Cash on delivery.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Cash on Delivery (automatic fallback) */}
+                {method === 'cod' && (
+                  <div style={{ paddingTop: 8, fontSize: '0.88rem', lineHeight: 1.55 }}>
+                    <div style={{ opacity: 0.8 }}>
+                      Pay <strong>{formattedAmount}</strong> directly at delivery via cash or doorstep UPI QR. No advance charge is created.
+                    </div>
+                    {fallbackNote && <div className="tgp-note">{fallbackNote}</div>}
+                  </div>
+                )}
+
                 {/* UPI */}
                 {method === 'upi' && (
                   <>
@@ -1321,49 +1446,6 @@ export function TwiggyPayModal({
                     </div>
                   </>
                 )}
-
-                {/* Wallet Balance */}
-                {method === 'wallet' && (
-                  <div style={{ paddingTop: 4 }}>
-                    <div className="tgp-balance-row">
-                      <span style={{ opacity: 0.62 }}>Available balance</span>
-                      <span style={{ fontWeight: 600 }}>{formatInr(DEMO_WALLET_BALANCE)}</span>
-                    </div>
-                    <div className="tgp-balance-row">
-                      <span style={{ opacity: 0.62 }}>This order</span>
-                      <span>−{formattedAmount}</span>
-                    </div>
-                    <div className="tgp-balance-row" style={{ borderBottom: 'none', paddingTop: 12 }}>
-                      <span style={{ fontWeight: 600 }}>Remaining</span>
-                      <span
-                        style={{
-                          fontWeight: 700,
-                          color: insufficient ? '#b91c1c' : undefined,
-                        }}
-                      >
-                        {insufficient
-                          ? `Short by ${formatInr(amount - DEMO_WALLET_BALANCE)}`
-                          : formatInr(balanceAfter)}
-                      </span>
-                    </div>
-                    <div className="tgp-meter" aria-hidden="true">
-                      <div
-                        className="tgp-meter-fill"
-                        style={{
-                          width: `${usedPct}%`,
-                          background: insufficient ? '#b91c1c' : undefined,
-                        }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Cash on Delivery */}
-                {method === 'cod' && (
-                  <div style={{ paddingTop: 8, fontSize: '0.88rem', lineHeight: 1.55, opacity: 0.78 }}>
-                    Pay <strong>{formattedAmount}</strong> directly at delivery via cash or doorstep UPI QR. No advance charge is created.
-                  </div>
-                )}
               </div>
 
               {errorMsg && (
@@ -1375,7 +1457,7 @@ export function TwiggyPayModal({
               <button
                 type="button"
                 className="tgp-cta"
-                disabled={!intent || qrScanning || (method === 'wallet' && insufficient)}
+                disabled={!intent || qrScanning}
                 onClick={handlePrimaryAction}
               >
                 {!intent && <Loader2 size={15} className="tgp-spin" />}
@@ -1537,6 +1619,18 @@ export function TwiggyPayModal({
                     <span className="tgp-meta-key">Method</span>
                     <span className="tgp-meta-val">{methodSummaryLabel()}</span>
                   </div>
+                  {settledBalance !== null && String(paidIntent.method ?? method).toLowerCase() === 'wallet' && (
+                    <div className="tgp-meta-row">
+                      <span className="tgp-meta-key">Remaining</span>
+                      <span className="tgp-meta-val">{formatInr(settledBalance)}</span>
+                    </div>
+                  )}
+                  {fallbackNote && String(paidIntent.method ?? method).toLowerCase() === 'cod' && (
+                    <div className="tgp-meta-row">
+                      <span className="tgp-meta-key">Note</span>
+                      <span className="tgp-meta-val">Wallet short → COD</span>
+                    </div>
+                  )}
                   <div className="tgp-meta-row">
                     <span className="tgp-meta-key">Reference</span>
                     <button

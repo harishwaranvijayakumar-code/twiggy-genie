@@ -9,6 +9,35 @@ export class ApiError extends Error {
   }
 }
 
+export function isInsufficientBalanceError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    if (err.status === 402) return true;
+    if (/insufficient|low.?balance/i.test(err.code)) return true;
+    if (/insufficient|not enough|short/i.test(err.message)) return true;
+    return false;
+  }
+  if (err instanceof Error) {
+    return /insufficient|not enough|short/i.test(err.message);
+  }
+  return false;
+}
+
+export interface WalletData {
+  balance: number;
+  currency?: string;
+  updated_at?: string;
+}
+
+export interface AutoCheckoutResult {
+  order: any;
+  paymentIntent: any;
+  preview: any;
+  method: 'wallet' | 'cod';
+  fallbackFrom?: 'wallet';
+  fallbackReason?: string;
+  walletBalanceAfter?: number;
+}
+
 export interface ProfileData {
   id: string;
   name: string;
@@ -18,6 +47,7 @@ export interface ProfileData {
   diet: 'jain' | 'veg' | 'eggetarian' | 'nonveg';
   allergens: string[];
   default_budget: number | null;
+  wallet_balance?: number;
   preferences?: Array<{ key: string; value: string; updated_at: string }>;
 }
 
@@ -255,6 +285,8 @@ export const api = {
   patchProfile: (token: string, body: Partial<ProfileData>) =>
     requestJson<ProfileData>('/api/profile', { method: 'PATCH', body: JSON.stringify(body) }, token),
 
+  getWallet: (token: string) => requestJson<WalletData>('/api/wallet', {}, token),
+
   getContext: (token: string) => requestJson<ContextData>('/api/context', {}, token),
 
   searchRestaurants: (token: string, params: Record<string, string | number | boolean | undefined>) => {
@@ -317,6 +349,100 @@ export const api = {
       token,
     ),
 
+  /**
+   * Zero-approval checkout helper using existing endpoints:
+   * defaults to Twiggy Wallet and falls back to Cash on Delivery when balance is insufficient.
+   */
+  autoCheckout: async (
+    token: string,
+    opts: { walletBalance?: number; idempotencyKey?: string; preview?: any } = {},
+  ): Promise<AutoCheckoutResult> => {
+    let preview = opts.preview ?? (await api.previewOrder(token));
+    if (preview?.requires_reconfirmation && preview?.confirmation_id) {
+      preview = await api.previewOrder(token, {
+        confirm_high_value: true,
+        previous_confirmation_id: String(preview.confirmation_id),
+      });
+    }
+
+    const confirmationId = String(preview?.confirmation_id ?? '');
+    if (!confirmationId) {
+      throw new ApiError(400, 'MISSING_CONFIRMATION_ID', 'Order preview did not return a confirmation ID.');
+    }
+
+    const total = Number(preview?.total ?? preview?.grand_total ?? preview?.amount ?? preview?.estimated_total ?? 0);
+
+    let balance: number | null =
+      typeof opts.walletBalance === 'number' && Number.isFinite(opts.walletBalance)
+        ? opts.walletBalance
+        : null;
+
+    if (balance === null) {
+      try {
+        const wallet = await api.getWallet(token);
+        if (typeof wallet?.balance === 'number' && Number.isFinite(wallet.balance)) {
+          balance = wallet.balance;
+        }
+      } catch (err) {
+        // Allow graceful fallback until /api/wallet is implemented on the server
+        if (!(err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501))) {
+          throw err;
+        }
+      }
+    }
+
+    let chosenMethod: 'wallet' | 'cod' = 'wallet';
+    let fallbackFrom: 'wallet' | undefined;
+    let fallbackReason: string | undefined;
+
+    if (balance !== null && balance < total) {
+      chosenMethod = 'cod';
+      fallbackFrom = 'wallet';
+      fallbackReason = `Twiggy Balance (₹${balance.toLocaleString('en-IN')}) is short by ₹${(total - balance).toLocaleString('en-IN')} — switched to Cash on delivery.`;
+    }
+
+    const intent = await api.createPaymentIntent(token, confirmationId, total);
+    let paymentIntent: any;
+
+    try {
+      paymentIntent = await api.confirmPayment(token, String(intent.id), { method: chosenMethod });
+    } catch (err) {
+      if (chosenMethod === 'wallet' && isInsufficientBalanceError(err)) {
+        chosenMethod = 'cod';
+        fallbackFrom = 'wallet';
+        fallbackReason = 'Insufficient Twiggy Balance — switched to Cash on delivery.';
+        paymentIntent = await api.confirmPayment(token, String(intent.id), { method: 'cod' });
+      } else {
+        throw err;
+      }
+    }
+
+    const idemKey = opts.idempotencyKey ?? makeIdempotencyKey();
+    const order = await api.placeOrder(token, confirmationId, idemKey, String(paymentIntent.id));
+
+    const serverBal = paymentIntent?.wallet_balance_after ?? paymentIntent?.wallet_balance;
+    const walletBalanceAfter =
+      chosenMethod === 'wallet'
+        ? typeof serverBal === 'number' && Number.isFinite(serverBal)
+          ? serverBal
+          : balance !== null
+            ? Math.max(0, balance - total)
+            : undefined
+        : balance !== null
+          ? balance
+          : undefined;
+
+    return {
+      order,
+      paymentIntent,
+      preview,
+      method: chosenMethod,
+      fallbackFrom,
+      fallbackReason,
+      walletBalanceAfter,
+    };
+  },
+
   listOrders: (token: string) => requestJson<{ orders: any[] }>('/api/orders', {}, token),
 
   cancelOrder: (token: string, orderId: string) =>
@@ -339,6 +465,7 @@ export const api = {
     onEvent: (event: string, data: any) => void,
     signal?: AbortSignal,
     simulateOutage = false,
+    autoOrder = false,
   ) => {
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
@@ -346,7 +473,7 @@ export const api = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ message, history, simulateOutage }),
+      body: JSON.stringify({ message, history, simulateOutage, autoOrder }),
       signal,
     });
     await consumeSse(res, onEvent, signal);

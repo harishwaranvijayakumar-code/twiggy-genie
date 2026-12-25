@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Twiggy Genie — Features Studio</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #262b36;
+      --text: #eef1f6;
+      --muted: #98a2b3;
+      --accent: #fc8019;
+      --accent-soft: rgba(252, 128, 25, 0.14);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 20px;
+      background: rgba(15, 17, 21, 0.9);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+    .auth-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    input, select, textarea, button {
+      font: inherit; color: var(--text); background: #0c0e12;
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    }
+    button { cursor: pointer; background: var(--card); transition: 0.15s; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #0f1115; font-weight: 600; }
+    main { max-width: 1120px; margin: 0 auto; padding: 20px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .tab { padding: 8px 14px; border-radius: 999px; font-size: 14px; color: var(--muted); }
+    .tab.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .panel { display: none; }
+    .panel.active { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .card h3 { margin: 0; font-size: 15px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row > * { flex: 1; min-width: 110px; }
+    pre {
+      margin: 0; padding: 10px; border-radius: 8px; background: #0c0e12;
+      border: 1px solid var(--border); font-size: 12px; overflow: auto; max-height: 260px;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .badge.ok { background: rgba(34,197,94,.15); color: var(--ok); }
+    .badge.err { background: rgba(239,68,68,.15); color: var(--err); }
+    #status { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="dot"></span> Twiggy Genie · Features Studio</div>
+    <div class="auth-bar">
+      <input id="token" placeholder="Bearer token (twg_...)" style="min-width:220px" />
+      <button onclick="saveToken()">Use Token</button>
+      <button class="primary" onclick="guestLogin()">Guest Session</button>
+      <span id="status">Not connected</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('b1', this)">Batch 1 · Addresses & One</button>
+      <button class="tab" onclick="showTab('b2', this)">Batch 2 · Nutrition & Picks</button>
+      <button class="tab" onclick="showTab('b3', this)">Batch 3 · Taste & Analytics</button>
+      <button class="tab" onclick="showTab('b4', this)">Batch 4 · Group & Coupons</button>
+    </div>
+
+    <!-- Batch 1 -->
+    <section id="b1" class="panel active">
+      <div class="card">
+        <h3>Saved Addresses</h3>
+        <div class="row">
+          <button onclick="callApi('/api/addresses', 'GET', null, 'b1-addr-out')">List Addresses</button>
+        </div>
+        <div class="row">
+          <input id="b1-label" placeholder="Label (e.g. Home)" />
+          <input id="b1-city" placeholder="City" value="Bengaluru" />
+        </div>
+        <input id="b1-address" placeholder="Full street address" />
+        <button class="primary" onclick="createAddress()">Save Address</button>
+        <pre id="b1-addr-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Twiggy One Membership</h3>
+        <div class="row">
+          <button onclick="callApi('/api/membership', 'GET', null, 'b1-one-out')">Status</button>
+          <button onclick="callApi('/api/membership/savings', 'GET', null, 'b1-one-out')">Savings</button>
+        </div>
+        <div class="row">
+          <select id="b1-plan">
+            <option value="FREE">FREE</option>
+            <option value="ONE_LITE">ONE_LITE</option>
+            <option value="ONE" selected>ONE</option>
+            <option value="ONE_BLCK">ONE_BLCK</option>
+          </select>
+          <button class="primary" onclick="subscribePlan()">Subscribe</button>
+        </div>
+        <pre id="b1-one-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Eco & Delivery Preferences</h3>
+        <div class="row">
+          <select id="b1-drop">
+            <option value="HAND_TO_ME">Hand to me</option>
+            <option value="LEAVE_AT_DOOR">Leave at door</option>
+            <option value="LEAVE_WITH_SECURITY">Leave with security</option>
+          </select>
+          <label class="muted" style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="b1-cutlery" checked /> Cutlery opt-out
+          </label>
+        </div>
+        <button class="primary" onclick="updateEco()">Update Active Address</button>
+        <pre id="b1-eco-out">Ready.</pre>
+      </div>
+    </section>
+
+    <!-- Batch 2 -->
+    <section id="b2" class="panel">
+      <div class="card">
+        <h3>Nutrition Search</h3>
+        <div class="row">
+          <input id="b2-prot" type="number" placeholder="Min protein (g)" value="20" />
+          <input id="b2-cal" type="number" placeholder="Max calories" value="650" />
+        </div>
+        <button class="primary" onclick="searchNutrition()">Search Dishes</button>
+        <pre id="b2-nut-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Weather & Context Picks</h3>
+        <div class="row">
+          <select id="b2-weather">
+            <option value="">Live Weather</option>
+            <option value="RAINY">RAINY</option>
+            <option value="HOT">HOT</option>
+            <option value="CHILLY">CHILLY</option>
+          </select>
+          <select id="b2-mood">
+            <option value="">Any mood</option>
+            <option value="comfort">comfort</option>
+            <option value="light">light</option>
+            <option value="high_protein">high_protein</option>
+            <option value="quick">quick</option>
+          </select>
+        </div>
+        <button class="primary" onclick="getContextPicks()">Get Recommendations</button>
+        <pre id="b2-ctx-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Curated Collections</h3>
+        <div class="row">
+          <button onclick="callApi('/api/collections', 'GET', null, 'b2-col-out')">List All 8 Collections</button>
+          <button onclick="callApi('/api/cart/nutrition', 'GET', null, 'b2-col-out')">Cart Macros</button>
+        </div>
+        <pre id="b2-col-out">Ready.</pre>
+      </div>
+    </section>
+
+    <!-- Batch 3 -->
+    <section id="b3" class="panel">
+      <div class="card">
+        <h3>Taste Memory Profile</h3>
+        <div class="row">
+          <input id="b3-cuisines" placeholder="Liked cuisines (comma-sep)" value="South Indian,North Indian" />
+          <input id="b3-spice" type="number" min="0" max="5" placeholder="Max spice (0-5)" value="3" />
+        </div>
+        <div class="row">
+          <button onclick="callApi('/api/taste-memory', 'GET', null, 'b3-taste-out')">Load</button>
+          <button class="primary" onclick="saveTaste()">Save Taste Memory</button>
+        </div>
+        <pre id="b3-taste-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Order Review & Sentiment</h3>
+        <div class="row">
+          <input id="b3-order-id" placeholder="Order ID (ORD-...)" />
+          <select id="b3-rating">
+            <option value="5">5 ★</option><option value="4">4 ★</option>
+            <option value="3">3 ★</option><option value="2">2 ★</option><option value="1">1 ★</option>
+          </select>
+        </div>
+        <textarea id="b3-review" rows="2" placeholder="Write a quick review..."></textarea>
+        <div class="row">
+          <button class="primary" onclick="submitReview()">Submit Review</button>
+          <button onclick="callApi('/api/reviews', 'GET', null, 'b3-rev-out')">List Reviews</button>
+        </div>
+        <pre id="b3-rev-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Personal Spend Analytics</h3>
+        <button class="primary" onclick="callApi('/api/analytics/orders', 'GET', null, 'b3-ana-out')">Refresh Analytics</button>
+        <pre id="b3-ana-out">Ready.</pre>
+      </div>
+    </section>
+
+    <!-- Batch 4 -->
+    <section id="b4" class="panel">
+      <div class="card">
+        <h3>Group Order Rooms</h3>
+        <div class="row">
+          <input id="b4-title" placeholder="Room title" value="Friday Team Lunch" />
+          <button class="primary" onclick="createRoom()">Create Room</button>
+        </div>
+        <div class="row">
+          <input id="b4-code" placeholder="Room Code (GRP-...)" />
+          <input id="b4-name" placeholder="Friend name" value="Ananya" />
+          <button onclick="joinRoom()">Join</button>
+        </div>
+        <div class="row">
+          <input id="b4-dish" placeholder="Dish ID (D0001)" value="D0001" />
+          <button onclick="addRoomItem()">Add Dish</button>
+        </div>
+        <pre id="b4-grp-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Bill Splitter</h3>
+        <div class="row">
+          <select id="b4-split-mode">
+            <option value="EVEN">EVEN</option>
+            <option value="ITEMIZED">ITEMIZED</option>
+          </select>
+          <button class="primary" onclick="splitBill()">Split Room Bill</button>
+        </div>
+        <pre id="b4-split-out">Ready.</pre>
+      </div>
+
+      <div class="card">
+        <h3>Coupons & Promo Simulator</h3>
+        <div class="row">
+          <button onclick="callApi('/api/coupons', 'GET', null, 'b4-cpn-out')">List Coupons</button>
+        </div>
+        <div class="row">
+          <input id="b4-coupon" placeholder="Code (WELCOME50, FLAT100)" value="FLAT100" />
+          <input id="b4-sub" type="number" placeholder="Subtotal ₹ (optional)" value="550" />
+          <button class="primary" onclick="previewCoupon()">Preview</button>
+        </div>
+        <pre id="b4-cpn-out">Ready.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const tokenInput = document.getElementById('token');
+    const statusEl = document.getElementById('status');
+    const saved = localStorage.getItem('twiggy_token') || localStorage.getItem('token') || '';
+    if (saved) {
+      tokenInput.value = saved;
+      statusEl.textContent = 'Token loaded';
+    }
+
+    function saveToken() {
+      localStorage.setItem('twiggy_token', tokenInput.value.trim());
+      statusEl.textContent = tokenInput.value.trim() ? 'Token saved' : 'Cleared';
+    }
+
+    async function guestLogin() {
+      try {
+        const res = await fetch('/api/auth/guest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ city: 'Bengaluru' }),
+        });
+        const data = await res.json();
+        if (data.token) {
+          tokenInput.value = data.token;
+          saveToken();
+          statusEl.textContent = `Guest (${data.user?.city || 'Bengaluru'})`;
+        } else {
+          statusEl.textContent = 'Guest login failed';
+        }
+      } catch (e) {
+        statusEl.textContent = e.message;
+      }
+    }
+
+    function showTab(id, btn) {
+      document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    async function callApi(url, method = 'GET', body = null, outId = null) {
+      const token = tokenInput.value.trim();
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (token) opts.headers['Authorization'] = `Bearer ${token}`;
+      if (body) opts.body = JSON.stringify(body);
+      const out = outId ? document.getElementById(outId) : null;
+      if (out) out.textContent = 'Loading...';
+      try {
+        const res = await fetch(url, opts);
+        const data = await res.json().catch(() => ({}));
+        if (out) out.textContent = JSON.stringify(data, null, 2);
+        return data;
+      } catch (e) {
+        if (out) out.textContent = `Error: ${e.message}`;
+        return null;
+      }
+    }
+
+    // Batch 1
+    function createAddress() {
+      callApi('/api/addresses', 'POST', {
+        label: document.getElementById('b1-label').value || 'Home',
+        city: document.getElementById('b1-city').value || 'Bengaluru',
+        address: document.getElementById('b1-address').value || 'MG Road, Bengaluru',
+        set_active: true,
+      }, 'b1-addr-out');
+    }
+    function subscribePlan() {
+      callApi('/api/membership/subscribe', 'POST', {
+        plan_id: document.getElementById('b1-plan').value,
+      }, 'b1-one-out');
+    }
+    function updateEco() {
+      callApi('/api/addresses/active/preferences', 'PUT', {
+        cutlery_opt_out: document.getElementById('b1-cutlery').checked,
+        drop_off_preset: document.getElementById('b1-drop').value,
+      }, 'b1-eco-out');
+    }
+
+    // Batch 2
+    function searchNutrition() {
+      const p = document.getElementById('b2-prot').value;
+      const c = document.getElementById('b2-cal').value;
+      callApi(`/api/nutrition/search?min_protein_g=${p}&max_calories=${c}&limit=8`, 'GET', null, 'b2-nut-out');
+    }
+    function getContextPicks() {
+      const w = document.getElementById('b2-weather').value;
+      const m = document.getElementById('b2-mood').value;
+      const qs = new URLSearchParams();
+      if (w) qs.set('weather_override', w);
+      if (m) qs.set('mood', m);
+      qs.set('limit', '6');
+      callApi(`/api/recommendations/context?${qs}`, 'GET', null, 'b2-ctx-out');
+    }
+
+    // Batch 3
+    function saveTaste() {
+      const cuisines = document.getElementById('b3-cuisines').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const maxSpice = Number(document.getElementById('b3-spice').value);
+      callApi('/api/taste-memory', 'PATCH', {
+        liked_cuisines: cuisines,
+        preferred_spice_max: Number.isFinite(maxSpice) ? maxSpice : null,
+      }, 'b3-taste-out');
+    }
+    function submitReview() {
+      const id = document.getElementById('b3-order-id').value.trim();
+      if (!id) return;
+      callApi(`/api/orders/${encodeURIComponent(id)}/review`, 'POST', {
+        rating: Number(document.getElementById('b3-rating').value),
+        text: document.getElementById('b3-review').value,
+      }, 'b3-rev-out');
+    }
+
+    // Batch 4
+    async function createRoom() {
+      const data = await callApi('/api/group-orders', 'POST', {
+        title: document.getElementById('b4-title').value || 'Team Lunch',
+      }, 'b4-grp-out');
+      if (data?.room?.code) document.getElementById('b4-code').value = data.room.code;
+    }
+    function joinRoom() {
+      const code = document.getElementById('b4-code').value.trim();
+      if (!code) return;
+      callApi(`/api/group-orders/${encodeURIComponent(code)}/join`, 'POST', {
+        participant_name: document.getElementById('b4-name').value || 'Guest',
+      }, 'b4-grp-out');
+    }
+    function addRoomItem() {
+      const code = document.getElementById('b4-code').value.trim();
+      if (!code) return;
+      callApi(`/api/group-orders/${encodeURIComponent(code)}/items`, 'POST', {
+        participant_name: document.getElementById('b4-name').value || 'Guest',
+        dish_id: document.getElementById('b4-dish').value.trim() || 'D0001',
+        quantity: 1,
+      }, 'b4-grp-out');
+    }
+    function splitBill() {
+      const code = document.getElementById('b4-code').value.trim();
+      if (!code) return;
+      callApi(`/api/group-orders/${encodeURIComponent(code)}/split`, 'POST', {
+        mode: document.getElementById('b4-split-mode').value,
+      }, 'b4-split-out');
+    }
+    function previewCoupon() {
+      const sub = document.getElementById('b4-sub').value;
+      const body = { code: document.getElementById('b4-coupon').value.trim() };
+      if (sub) body.subtotal = Number(sub);
+      callApi('/api/coupons/preview', 'POST', body, 'b4-cpn-out');
+    }
+  </script>
+</body>
+</html>

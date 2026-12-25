@@ -415,12 +415,13 @@ export class Batch3Features {
     const existing = this.reviewsByUser.get(user.id) ?? [];
     const filtered = existing.filter((r) => r.order_id !== order.id);
 
+    const restaurant = await this.service.store.getRestaurant(order.restaurant_id);
     const review: OrderReview = {
       id: `REV-${randomBytes(4).toString('hex').toUpperCase()}`,
       order_id: order.id,
       user_id: user.id,
       restaurant_id: order.restaurant_id,
-      restaurant_name: sanitizeUntrustedText(order.restaurant_name),
+      restaurant_name: sanitizeUntrustedText(restaurant?.name ?? order.restaurant_id),
       rating,
       text: cleanText,
       sentiment,
@@ -487,9 +488,13 @@ export class Batch3Features {
 
     const uniqueRestIds = [...new Set(activeOrCompleted.map((o) => o.restaurant_id))];
     const cuisineByRest = new Map<string, string>();
+    const restNameById = new Map<string, string>();
     for (const rid of uniqueRestIds) {
       const r = await this.service.store.getRestaurant(rid);
-      if (r) cuisineByRest.set(rid, r.cuisine);
+      if (r) {
+        cuisineByRest.set(rid, r.cuisine);
+        restNameById.set(rid, sanitizeUntrustedText(r.name));
+      }
     }
     const cuisineMap = new Map<string, { order_count: number; spend_inr: number }>();
 
@@ -509,7 +514,7 @@ export class Batch3Features {
       windowCounts.set(winLabel, (windowCounts.get(winLabel) ?? 0) + 1);
 
       const rEntry = restMap.get(o.restaurant_id) ?? {
-        restaurant_name: sanitizeUntrustedText(o.restaurant_name),
+        restaurant_name: restNameById.get(o.restaurant_id) ?? o.restaurant_id,
         order_count: 0,
         spend_inr: 0,
       };

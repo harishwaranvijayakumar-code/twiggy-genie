@@ -131,6 +131,7 @@ const ChatStreamSchema = z.object({
     .max(12)
     .optional(),
   simulateOutage: z.boolean().optional(),
+  autoOrder: z.boolean().optional(),
 });
 
 const AdversarialSchema = z.object({
@@ -274,7 +275,8 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   app.get('/api/profile', requireAuth, async (req, res) => {
     const prefs = await service.getPreferences(req.user!);
-    res.json({ ...service.getProfile(req.user!), ...prefs });
+    const wallet_balance = await service.getWalletBalance(req.user!).catch(() => req.user!.wallet_balance);
+    res.json({ ...service.getProfile(req.user!), wallet_balance, ...prefs });
   });
 
   app.patch('/api/profile', requireAuth, async (req, res) => {
@@ -380,7 +382,9 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   app.post('/api/payments/:id/confirm', requireAuth, async (req, res) => {
     const body = ConfirmPaymentSchema.parse(req.body);
-    const intent = demoPayments.confirmIntent(req.user!.id, String(req.params.id), body);
+    const intent = await demoPayments.confirmIntent(req.user!.id, String(req.params.id), body, {
+      debitWallet: (amount) => service.store.debitWallet(req.user!.id, amount),
+    });
     if (intent.status === 'FAILED') {
       return res.status(402).json({
         error: {
@@ -398,7 +402,22 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     const headerKey = req.headers['idempotency-key'];
     const idemKey =
       (typeof headerKey === 'string' && headerKey.trim()) || body.idempotency_key || undefined;
-    const order = await service.placeOrder(req.user!, body.confirmation_id, idemKey);
+
+    let paymentMeta: { paymentMethod?: any; paymentIntentId?: string; paymentReference?: string | null } | undefined;
+    if (body.payment_intent_id) {
+      try {
+        const intent = demoPayments.getIntent(req.user!.id, body.payment_intent_id);
+        paymentMeta = {
+          paymentMethod: intent.method,
+          paymentIntentId: intent.id,
+          paymentReference: intent.reference,
+        };
+      } catch {
+        // non-fatal if intent missing
+      }
+    }
+
+    const order = await service.placeOrder(req.user!, body.confirmation_id, idemKey, paymentMeta);
     if (body.payment_intent_id) {
       try {
         demoPayments.attachOrder(req.user!.id, body.payment_intent_id, order.id);
@@ -507,8 +526,11 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
-    const cancelled = await service.cancelOrder(req.user!, String(req.params.id));
-    const refund = demoPayments.refundByOrderId(req.user!.id, String(req.params.id));
+    const orderId = String(req.params.id);
+    const cancelled = await service.cancelOrder(req.user!, orderId);
+    const refund = await demoPayments.refundByOrderIdAsync(req.user!.id, orderId, (amount) =>
+      service.creditWallet(req.user!, amount),
+    );
     res.json({ ...cancelled, ...(refund ? { refund } : {}) });
   });
 
@@ -536,6 +558,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
         message: body.message,
         history: body.history,
         simulateOutage: Boolean(body.simulateOutage),
+        autoOrder: Boolean(body.autoOrder),
         onEvent: (ev) => {
           if (!disconnected) writeSse(res, ev.type, ev);
         },

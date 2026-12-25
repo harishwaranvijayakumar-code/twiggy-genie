@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { AppError } from './types.js';
+import { AppError, type PaymentMethod } from './types.js';
 
-export type PaymentMethod = 'upi' | 'card' | 'wallet' | 'cod';
+export type { PaymentMethod };
 export type PaymentStatus = 'PENDING' | 'AUTHORIZED' | 'CAPTURED' | 'FAILED' | 'REFUNDED';
 
 export interface PaymentIntent {
@@ -17,8 +17,13 @@ export interface PaymentIntent {
   failure_reason: string | null;
   refund_id: string | null;
   order_id: string | null;
+  wallet_balance_after?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ConfirmPaymentHooks {
+  debitWallet?: (amount: number) => Promise<number | null>;
 }
 
 const DEMO_SECRET = process.env.PAYMENT_WEBHOOK_SECRET || 'twg_pay_demo_hmac_secret';
@@ -58,12 +63,16 @@ export class DemoPaymentEngine {
   getIntent(userId: string, intentId: string): PaymentIntent {
     const intent = this.intents.get(intentId);
     if (!intent || intent.user_id !== userId) {
-      throw new AppError({ status: 404, code: 'PAYMENT_NOT_FOUND', message: `Payment intent ${intentId} not found.` });
+      throw new AppError({
+        status: 404,
+        code: 'PAYMENT_NOT_FOUND',
+        message: `Payment intent ${intentId} not found.`,
+      });
     }
     return intent;
   }
 
-  confirmIntent(
+  async confirmIntent(
     userId: string,
     intentId: string,
     input: {
@@ -72,11 +81,16 @@ export class DemoPaymentEngine {
       otp?: string;
       card_last4?: string;
     },
-  ): PaymentIntent {
+    hooks?: ConfirmPaymentHooks,
+  ): Promise<PaymentIntent> {
     const intent = this.getIntent(userId, intentId);
-    if (intent.status === 'CAPTURED') return intent;
+    if (intent.status === 'CAPTURED' || intent.status === 'AUTHORIZED') return intent;
     if (intent.status === 'REFUNDED') {
-      throw new AppError({ status: 409, code: 'PAYMENT_REFUNDED', message: 'This payment was already refunded.' });
+      throw new AppError({
+        status: 409,
+        code: 'PAYMENT_REFUNDED',
+        message: 'This payment was already refunded.',
+      });
     }
 
     const now = new Date().toISOString();
@@ -103,6 +117,16 @@ export class DemoPaymentEngine {
       }
       intent.reference = `CARD-${input.card_last4 || '4242'}/${randomBytes(3).toString('hex').toUpperCase()}`;
     } else if (input.method === 'wallet') {
+      if (hooks?.debitWallet) {
+        const balanceAfter = await hooks.debitWallet(intent.amount);
+        if (balanceAfter === null) {
+          intent.status = 'FAILED';
+          intent.failure_reason = `Insufficient Twiggy Balance for ₹${intent.amount} (INSUFFICIENT_WALLET_BALANCE).`;
+          intent.signature = signReceipt(intent.id, intent.confirmation_id, intent.amount, intent.status);
+          return intent;
+        }
+        intent.wallet_balance_after = balanceAfter;
+      }
       intent.reference = `TWGWAL/${randomBytes(4).toString('hex').toUpperCase()}`;
     } else {
       intent.reference = `COD/${randomBytes(3).toString('hex').toUpperCase()}`;
@@ -132,6 +156,19 @@ export class DemoPaymentEngine {
       }
     }
     return null;
+  }
+
+  async refundByOrderIdAsync(
+    userId: string,
+    orderId: string,
+    creditWallet?: (amount: number) => Promise<number>,
+  ): Promise<PaymentIntent | null> {
+    const refunded = this.refundByOrderId(userId, orderId);
+    if (!refunded) return null;
+    if (refunded.method === 'wallet' && creditWallet) {
+      refunded.wallet_balance_after = await creditWallet(refunded.amount);
+    }
+    return refunded;
   }
 }
 

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import pg from 'pg';
 import {
   AppError,
+  DEFAULT_WALLET_BALANCE,
   type CartRecord,
   type CommerceStore,
   type ConfirmationRecord,
@@ -75,6 +76,8 @@ function mapUser(row: Record<string, any>): User {
     diet: row.diet,
     allergens: row.allergens ?? [],
     default_budget: row.default_budget == null ? null : Number(row.default_budget),
+    wallet_balance:
+      row.wallet_balance == null ? DEFAULT_WALLET_BALANCE : Number(row.wallet_balance),
     is_eval: Boolean(row.is_eval),
     is_guest: Boolean(row.is_guest),
     created_at: new Date(row.created_at),
@@ -88,6 +91,9 @@ function mapOrder(row: Record<string, any>): OrderRecord {
     restaurant_id: row.restaurant_id,
     confirmation_id: row.confirmation_id ?? null,
     idempotency_key: row.idempotency_key ?? null,
+    payment_method: row.payment_method ?? null,
+    payment_intent_id: row.payment_intent_id ?? null,
+    payment_reference: row.payment_reference ?? null,
     items: (row.items_json ?? []) as OrderItemSnapshot[],
     subtotal: Number(row.subtotal),
     gst: Number(row.gst),
@@ -141,6 +147,14 @@ export class PostgresStore implements CommerceStore {
       const sql = readFileSync(join(migrationsDir, file), 'utf8');
       await this.pool.query(sql);
     }
+
+    // Idempotent additive migrations for wallet balance & order payment metadata
+    await this.pool.query(
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance INTEGER NOT NULL DEFAULT 2500',
+    );
+    await this.pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_method TEXT');
+    await this.pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_intent_id TEXT');
+    await this.pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reference TEXT');
   }
 
   async ping(): Promise<boolean> {
@@ -245,14 +259,21 @@ export class PostgresStore implements CommerceStore {
   }
 
   async createUser(user: User): Promise<User> {
+    const walletBalance =
+      typeof user.wallet_balance === 'number' && Number.isFinite(user.wallet_balance)
+        ? Math.max(0, Math.round(user.wallet_balance))
+        : DEFAULT_WALLET_BALANCE;
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO users (id, email, password_hash, name, address, city, lat, lng, diet, allergens, default_budget, is_eval, is_guest)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        `INSERT INTO users (
+           id, email, password_hash, name, address, city, lat, lng,
+           diet, allergens, default_budget, wallet_balance, is_eval, is_guest
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
         [
           user.id, user.email.trim().toLowerCase(), user.password_hash, user.name, user.address,
           user.city, user.lat, user.lng, user.diet, user.allergens, user.default_budget,
-          user.is_eval, user.is_guest,
+          walletBalance, user.is_eval, user.is_guest,
         ],
       );
       return mapUser(rows[0]!);
@@ -293,6 +314,63 @@ export class PostgresStore implements CommerceStore {
       vals,
     );
     return rows[0] ? mapUser(rows[0]) : null;
+  }
+
+  async getWalletBalance(userId: string): Promise<number> {
+    const { rows } = await this.pool.query('SELECT wallet_balance FROM users WHERE id = $1', [userId]);
+    if (!rows[0]) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    return rows[0].wallet_balance == null ? DEFAULT_WALLET_BALANCE : Number(rows[0].wallet_balance);
+  }
+
+  async debitWallet(userId: string, amount: number): Promise<number | null> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        message: 'Wallet debit amount must be a non-negative number.',
+      });
+    }
+    const amt = Math.round(amount);
+    if (amt === 0) return this.getWalletBalance(userId);
+
+    const { rows } = await this.pool.query(
+      `UPDATE users
+       SET wallet_balance = wallet_balance - $2
+       WHERE id = $1 AND wallet_balance >= $2
+       RETURNING wallet_balance`,
+      [userId, amt],
+    );
+    if (rows[0]) return Number(rows[0].wallet_balance);
+
+    const exists = await this.pool.query('SELECT 1 FROM users WHERE id = $1', [userId]);
+    if (!exists.rows[0]) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    return null;
+  }
+
+  async creditWallet(userId: string, amount: number): Promise<number> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        message: 'Wallet credit amount must be a non-negative number.',
+      });
+    }
+    const amt = Math.round(amount);
+    const { rows } = await this.pool.query(
+      `UPDATE users
+       SET wallet_balance = wallet_balance + $2
+       WHERE id = $1
+       RETURNING wallet_balance`,
+      [userId, amt],
+    );
+    if (!rows[0]) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    return Number(rows[0].wallet_balance);
   }
 
   async saveToken(tokenHash: string, userId: string, expiresAt: Date): Promise<void> {
@@ -599,13 +677,15 @@ export class PostgresStore implements CommerceStore {
       const oRes = await client.query(
         `INSERT INTO orders (
            id, user_id, restaurant_id, confirmation_id, idempotency_key, items_json,
-           subtotal, gst, delivery_fee, total, delivery_address, eta_minutes, status, placed_at
-         ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'PLACED',$13) RETURNING *`,
+           subtotal, gst, delivery_fee, total, delivery_address, eta_minutes, status, placed_at,
+           payment_method, payment_intent_id, payment_reference
+         ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,'PLACED',$13,$14,$15,$16) RETURNING *`,
         [
           input.newOrderId, user.id, restaurant.id, confirmation.confirmation_id,
           input.idempotencyKey ?? null, JSON.stringify(computed.items),
           computed.subtotal, computed.gst, computed.delivery_fee, computed.total,
           user.address, computed.eta_minutes, input.now,
+          input.paymentMethod ?? null, input.paymentIntentId ?? null, input.paymentReference ?? null,
         ],
       );
 

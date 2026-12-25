@@ -27,6 +27,7 @@ import {
 } from './security.js';
 import {
   AppError,
+  DEFAULT_WALLET_BALANCE,
   type City,
   type CommerceStore,
   type Diet,
@@ -34,6 +35,7 @@ import {
   type DishView,
   type OrderItemSnapshot,
   type OrderRecord,
+  type PaymentMethod,
   type PolicyReceipt,
   type PublicUser,
   type Restaurant,
@@ -47,6 +49,12 @@ export interface DishCustomization {
   spice_override?: number;
   modifiers?: string[];
   notes?: string;
+}
+
+export interface PlaceOrderPaymentMeta {
+  paymentMethod?: PaymentMethod | null;
+  paymentIntentId?: string | null;
+  paymentReference?: string | null;
 }
 
 export interface ServiceOptions {
@@ -230,6 +238,7 @@ export class CommerceService {
       diet: input.diet,
       allergens: normalizeAllergens(input.allergens),
       default_budget: input.default_budget ?? null,
+      wallet_balance: DEFAULT_WALLET_BALANCE,
       is_eval: false,
       is_guest: false,
       created_at: this.now(),
@@ -262,6 +271,7 @@ export class CommerceService {
       diet: 'veg',
       allergens: [],
       default_budget: 500,
+      wallet_balance: DEFAULT_WALLET_BALANCE,
       is_eval: false,
       is_guest: true,
       created_at: this.now(),
@@ -294,6 +304,7 @@ export class CommerceService {
       diet: input.diet,
       allergens: normalizeAllergens(input.allergens ?? []),
       default_budget: input.budget ?? null,
+      wallet_balance: DEFAULT_WALLET_BALANCE,
       is_eval: true,
       is_guest: false,
       created_at: this.now(),
@@ -309,6 +320,7 @@ export class CommerceService {
         city: user.city,
         budget: user.default_budget,
         address: user.address,
+        wallet_balance: user.wallet_balance,
       },
     };
   }
@@ -322,6 +334,14 @@ export class CommerceService {
 
   getProfile(user: User): PublicUser {
     return toPublicUser(user);
+  }
+
+  async getWalletBalance(user: User): Promise<number> {
+    return this.store.getWalletBalance(user.id);
+  }
+
+  async creditWallet(user: User, amount: number): Promise<number> {
+    return this.store.creditWallet(user.id, amount);
   }
 
   async updateProfile(
@@ -892,7 +912,12 @@ export class CommerceService {
     };
   }
 
-  async placeOrder(user: User, confirmationId: string, idempotencyKey?: string) {
+  async placeOrder(
+    user: User,
+    confirmationId: string,
+    idempotencyKey?: string,
+    paymentMeta?: PlaceOrderPaymentMeta,
+  ) {
     const trimmedConfirmationId = confirmationId.trim();
     if (!trimmedConfirmationId) {
       throw new AppError({ status: 400, code: 'CONFIRMATION_REQUIRED', message: 'confirmation_id from preview_order is required.' });
@@ -905,6 +930,9 @@ export class CommerceService {
       userId: user.id,
       confirmationId: trimmedConfirmationId,
       idempotencyKey: trimmedIdempotencyKey,
+      paymentMethod: paymentMeta?.paymentMethod ?? null,
+      paymentIntentId: paymentMeta?.paymentIntentId ?? null,
+      paymentReference: paymentMeta?.paymentReference ?? null,
       newOrderId,
       now,
       validateSnapshot: ({ user: u, cart, restaurant, dishesById, confirmation }) => {

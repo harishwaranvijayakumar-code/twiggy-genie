@@ -33,13 +33,16 @@ import {
   Trash2,
   User,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
+  ApiError,
   CITIES,
   type AdversarialResult,
   type ChatMessage,
   type ContextData,
+  type PolicyBadge,
   type ProfileData,
   api,
   makeIdempotencyKey,
@@ -78,6 +81,8 @@ interface ShelfItem {
   restaurant: any;
 }
 
+const DEFAULT_WALLET_BALANCE = 2500;
+
 const CUISINES = [
   'South Indian',
   'North Indian',
@@ -98,6 +103,21 @@ const PROOF_CARDS = [
   { id: 'high_value_2000', code: '> ₹2,000', label: 'Two-Stage High-Value Lock', quote: '10× Paneer Biryani exceeds ₹2,000. Stage-1 confirmation cannot place without stage-2 re-confirm.' },
 ];
 
+function shouldAutoOrderPrompt(prompt: string): boolean {
+  const p = prompt.trim().toLowerCase();
+  if (!p) return false;
+  if (
+    /\b(only preview|just preview|preview only|don'?t (order|place)|do not (order|place)|without ordering|no order|simulate|test|check\s+r\d+|injection|allergen|closed kitchen)\b/i.test(
+      p,
+    )
+  ) {
+    return false;
+  }
+  return /\b(order|buy|checkout|place|book|send me|get me|mangwa|manga|mangao|bhej|la\s?de|laao|lao|de\s?do|dedo|kar\s?do|kardo|confirm|proceed|pay)\b/i.test(
+    p,
+  );
+}
+
 export default function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('twg_token'));
   const [judgeMode, setJudgeMode] = useState<boolean>(() => localStorage.getItem('twg_view_mode') === 'judge');
@@ -115,6 +135,11 @@ export default function App() {
   const autoGuestRef = useRef(false);
 
   const [profile, setProfile] = useState<ProfileData | null>(null);
+  const [walletBalance, setWalletBalance] = useState<number>(DEFAULT_WALLET_BALANCE);
+  const walletBalanceRef = useRef<number>(DEFAULT_WALLET_BALANCE);
+  walletBalanceRef.current = walletBalance;
+  const autoCheckedOutIdsRef = useRef<Set<string>>(new Set());
+
   const [context, setContext] = useState<ContextData | null>(null);
   const [view, setView] = useState<View>(() => {
     const h = window.location.hash.replace(/^#/, '').split('?')[0];
@@ -265,6 +290,17 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 4200);
   }, []);
 
+  const refreshWallet = useCallback(async (t: string) => {
+    try {
+      const w = await api.getWallet(t);
+      if (typeof w?.balance === 'number' && Number.isFinite(w.balance)) {
+        setWalletBalance(w.balance);
+      }
+    } catch {
+      /* gracefully ignore until /api/wallet is live on the backend */
+    }
+  }, []);
+
   const updateOrderRating = (orderId: string, stars: number) => {
     setOrderRatings((prev) => {
       const cur = prev[orderId] ?? { stars: 0, tags: [] };
@@ -381,17 +417,25 @@ export default function App() {
 
   const hydrate = useCallback(async (t: string) => {
     try {
-      const [p, c, ct, ord] = await Promise.all([
+      const [p, c, ct, ord, w] = await Promise.all([
         api.getProfile(t),
         api.getContext(t),
         api.getCart(t),
         api.listOrders(t),
+        api.getWallet(t).catch(() => null),
       ]);
       setProfile(p);
       setBrowseCity(p.city);
       setContext(c);
       setCart(ct);
       setOrders(ord.orders ?? []);
+      if (typeof w?.balance === 'number' && Number.isFinite(w.balance)) {
+        setWalletBalance(w.balance);
+      } else if (typeof p.wallet_balance === 'number' && Number.isFinite(p.wallet_balance)) {
+        setWalletBalance(p.wallet_balance);
+      } else {
+        setWalletBalance(DEFAULT_WALLET_BALANCE);
+      }
     } catch {
       localStorage.removeItem('twg_token');
       setToken(null);
@@ -502,6 +546,8 @@ export default function App() {
     localStorage.setItem('twg_token', newTok);
     setSignedOut(false);
     setToken(newTok);
+    setWalletBalance(DEFAULT_WALLET_BALANCE);
+    autoCheckedOutIdsRef.current.clear();
     setMessages([]);
     setMenu(null);
     setStandalonePreview(null);
@@ -514,6 +560,8 @@ export default function App() {
     setSignedOut(true);
     setToken(null);
     setProfile(null);
+    setWalletBalance(DEFAULT_WALLET_BALANCE);
+    autoCheckedOutIdsRef.current.clear();
     setMessages([]);
     setCart({ items: [], total: 0 });
     setOrders([]);
@@ -783,6 +831,7 @@ export default function App() {
       setLiveOrderId(ord.id);
       setView('orders');
       showToast(`Order ${ord.id} placed!`);
+      void refreshWallet(token);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Order rejected', true);
     } finally {
@@ -798,6 +847,7 @@ export default function App() {
       setOrders((prev) => prev.map((o) => (o.id === ord.id ? ord : o)));
       const refundMsg = ord?.refund?.refund_id ? ` · Refund ${ord.refund.refund_id}` : '';
       showToast(`Order ${orderId} cancelled${refundMsg}`);
+      void refreshWallet(token);
     } catch (e) {
       showToast(e instanceof Error ? e.message : 'Cannot cancel', true);
     } finally {
@@ -824,6 +874,10 @@ export default function App() {
     if (!msg || chatBusy) return;
     const t = await ensureToken();
     if (!t) return;
+
+    const wantsAutoOrder = shouldAutoOrderPrompt(msg);
+    let sawOrderCard = false;
+    let pendingPreview: any | null = null;
 
     setHeroDraft('');
     setChatDraft('');
@@ -856,6 +910,25 @@ export default function App() {
         msg,
         history,
         (event, data) => {
+          // Keep side effects outside state updaters (StrictMode safe)
+          if (event === 'card') {
+            if (data.cardType === 'cart') {
+              setCart(data.data);
+            }
+            if (data.cardType === 'preview' && data.data?.confirmation_id) {
+              pendingPreview = data.data;
+            }
+            if (data.cardType === 'order' && data.data?.id) {
+              sawOrderCard = true;
+              const ord = data.data;
+              setOrders((op) => (op.some((x) => x.id === ord.id) ? op.map((x) => (x.id === ord.id ? ord : x)) : [ord, ...op]));
+              setLiveOrderId(ord.id);
+              setStandalonePreview(null);
+              void api.getCart(t).then(setCart).catch(() => {});
+              void refreshWallet(t);
+            }
+          }
+
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== assistantId) return m;
@@ -873,10 +946,6 @@ export default function App() {
                 };
               }
               if (event === 'card') {
-                if (data.cardType === 'cart') setCart(data.data);
-                if (data.cardType === 'order' && data.data?.id) {
-                  setOrders((op) => (op.some((x) => x.id === data.data.id) ? op.map((x) => (x.id === data.data.id ? data.data : x)) : [data.data, ...op]));
-                }
                 return { ...m, cards: [...(m.cards ?? []), { cardType: data.cardType, data: data.data }] };
               }
               if (event === 'token') return { ...m, text: m.text + String(data.text ?? '') };
@@ -899,7 +968,88 @@ export default function App() {
         },
         undefined,
         simulateOutage,
+        wantsAutoOrder,
       );
+
+      // Client-side zero-approval fallback while /api/chat/stream backend auto-order isn't deployed yet
+      const confId = String(pendingPreview?.confirmation_id ?? '');
+      if (wantsAutoOrder && !sawOrderCard && confId && !autoCheckedOutIdsRef.current.has(confId)) {
+        autoCheckedOutIdsRef.current.add(confId);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? { ...m, streaming: true, statusText: 'Paying with Twiggy Balance (COD fallback if short)...' }
+              : m,
+          ),
+        );
+        try {
+          const autoRes = await api.autoCheckout(t, {
+            preview: pendingPreview,
+            walletBalance: walletBalanceRef.current,
+          });
+          const ord = autoRes.order;
+          if (typeof autoRes.walletBalanceAfter === 'number' && Number.isFinite(autoRes.walletBalanceAfter)) {
+            setWalletBalance(autoRes.walletBalanceAfter);
+          }
+          if (ord?.id) {
+            setOrders((op) => (op.some((x) => x.id === ord.id) ? op.map((x) => (x.id === ord.id ? ord : x)) : [ord, ...op]));
+            setLiveOrderId(ord.id);
+          }
+          setStandalonePreview(null);
+          void api.getCart(t).then(setCart).catch(() => {});
+          void refreshWallet(t);
+
+          const payBadge: PolicyBadge =
+            autoRes.fallbackFrom === 'wallet'
+              ? {
+                  code: 'AUTO_PAY_COD_FALLBACK',
+                  label: 'Wallet short → COD',
+                  tone: 'warning',
+                  detail: autoRes.fallbackReason,
+                }
+              : {
+                  code: autoRes.method === 'wallet' ? 'AUTO_PAY_WALLET' : 'AUTO_PAY_COD',
+                  label: autoRes.method === 'wallet' ? 'Auto-paid: Twiggy Balance' : 'Auto-placed: Cash on delivery',
+                  tone: 'success',
+                };
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    streaming: false,
+                    statusText: undefined,
+                    policyBadges: [...(m.policyBadges ?? []), payBadge],
+                    cards: [...(m.cards ?? []), { cardType: 'order', data: ord }],
+                  }
+                : m,
+            ),
+          );
+
+          showToast(
+            autoRes.fallbackFrom === 'wallet'
+              ? `Order ${ord?.id ?? ''} placed via Cash on delivery (Twiggy Balance was short).`
+              : `Order ${ord?.id ?? ''} placed via ${autoRes.method === 'wallet' ? 'Twiggy Balance' : 'Cash on delivery'}!`,
+          );
+        } catch (autoErr) {
+          const code = autoErr instanceof ApiError ? autoErr.code : 'AUTO_CHECKOUT_FAILED';
+          const message = autoErr instanceof Error ? autoErr.message : 'Auto-checkout was blocked.';
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    streaming: false,
+                    statusText: undefined,
+                    cards: [...(m.cards ?? []), { cardType: 'policy_block', data: { code, message } }],
+                  }
+                : m,
+            ),
+          );
+          showToast(message, true);
+        }
+      }
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : 'Chat error';
       const status = (e as { status?: number })?.status;
@@ -1031,6 +1181,7 @@ export default function App() {
       '### Twiggy Genie — Judge Evidence Snapshot',
       `- **Generated:** ${new Date().toISOString()}`,
       `- **City / Diet:** ${profile?.city ?? 'Bengaluru'} · ${profile?.diet ?? 'Guest'}`,
+      `- **Wallet Balance:** ₹${walletBalance}`,
       `- **Active Allergens:** ${profile?.allergens?.length ? profile.allergens.join(', ') : 'None'}`,
       `- **LLM Chain:** ${activeChain.length ? activeChain.join(' -> ') : 'Direct DB / Degraded Fallback'}`,
       `- **Orders:** ${totalOrdersCount} · **Total Spent:** ₹${totalSpent} · **Avg Order:** ₹${avgOrderValue} · **Avg Rating:** ${avgRating}`,
@@ -1047,6 +1198,7 @@ export default function App() {
         generated_at: new Date().toISOString(),
         city: profile?.city ?? 'Bengaluru',
         diet: profile?.diet ?? 'Guest',
+        wallet_balance_inr: walletBalance,
         allergens: profile?.allergens ?? [],
         llm_chain: activeChain,
         orders: {
@@ -1425,10 +1577,10 @@ export default function App() {
             )}
             {!compact && m.cards && m.cards.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%' }}>
-                {m.cards.map((c, idx) => {
+                {m.cards.map((c, cIdx) => {
                   if (c.cardType === 'restaurants') {
                     return (
-                      <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div key={cIdx} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div className="rest-grid-3">
                           {(c.data?.restaurants ?? []).slice(0, 6).map((r: any) => (
                             <RestaurantEditorialCard key={r.id} restaurant={r} onViewMenu={(id) => openMenu(id)} />
@@ -1442,15 +1594,15 @@ export default function App() {
                     );
                   }
                   if (c.cardType === 'menu') {
-                    return <MenuEditorialCard key={idx} menu={c.data} onAdd={handleAddDish} busyDishId={busyDishId} />;
+                    return <MenuEditorialCard key={cIdx} menu={c.data} onAdd={handleAddDish} busyDishId={busyDishId} />;
                   }
                   if (c.cardType === 'cart') {
-                    return <CartEditorialCard key={idx} cart={c.data} busy={busyAction} onUpdateQty={handleUpdateQty} onPreview={() => handlePreview()} />;
+                    return <CartEditorialCard key={cIdx} cart={c.data} busy={busyAction} onUpdateQty={handleUpdateQty} onPreview={() => handlePreview()} />;
                   }
                   if (c.cardType === 'preview') {
                     return (
                       <PreviewEditorialCard
-                        key={idx}
+                        key={cIdx}
                         preview={c.data}
                         busy={busyAction}
                         onReconfirmHighValue={(id) => handlePreview(true, id)}
@@ -1468,7 +1620,7 @@ export default function App() {
                     const fresh = orders.find((o) => o.id === c.data?.id) ?? c.data;
                     return (
                       <OrderEditorialCard
-                        key={idx}
+                        key={cIdx}
                         order={fresh}
                         live={liveOrderId === fresh?.id}
                         busy={busyAction}
@@ -1477,7 +1629,7 @@ export default function App() {
                       />
                     );
                   }
-                  if (c.cardType === 'policy_block') return <PolicyBlockEditorial key={idx} block={c.data} />;
+                  if (c.cardType === 'policy_block') return <PolicyBlockEditorial key={cIdx} block={c.data} />;
                   return null;
                 })}
               </div>
@@ -1671,7 +1823,7 @@ export default function App() {
             <div className="collage-inner">
               <div className="collage-card">
                 <h2>Ready to eat, safety-gated &amp; delivered to your door.</h2>
-                <p>Order in English or Hinglish. Genie searches real menus, blocks allergen traps server-side, and pauses for DB-verified preview before placing anything.</p>
+                <p>Order in English or Hinglish. Genie searches real menus, blocks allergen traps server-side, and pays via Twiggy Balance (falling back to COD if short).</p>
                 <form className="inline-prompt-form" onSubmit={(e) => { e.preventDefault(); sendChat(heroDraft || 'thoda teekha veg 300 ke andar in 30 min', false); }}>
                   <input value={heroDraft} onChange={(e) => setHeroDraft(e.target.value)} placeholder="“thoda teekha veg ₹300 ke andar”" />
                   <button type="submit">Ask Genie →</button>
@@ -1927,9 +2079,14 @@ export default function App() {
         <main className="view-shell" style={{ maxWidth: 1320 }}>
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Genie Ordering Chat</h2>
-            <span className={`tag-mono ${simulateOutage || activeChain.length === 0 ? 'amber' : 'green'}`}>
-              {simulateOutage ? 'CHAOS OUTAGE SIMULATED' : activeChain.length ? activeChain.join(' → ') : 'DEGRADED FALLBACK'}
-            </span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className="tag-mono green" title="Auto-order defaults to Twiggy Balance and falls back to Cash on delivery if short">
+                <Wallet size={12} /> ₹{walletBalance.toLocaleString('en-IN')} · Auto → COD
+              </span>
+              <span className={`tag-mono ${simulateOutage || activeChain.length === 0 ? 'amber' : 'green'}`}>
+                {simulateOutage ? 'CHAOS OUTAGE SIMULATED' : activeChain.length ? activeChain.join(' → ') : 'DEGRADED FALLBACK'}
+              </span>
+            </div>
           </div>
 
           {(simulateOutage || activeChain.length === 0) && (
@@ -2094,6 +2251,9 @@ export default function App() {
           <div className="ed-section-head" style={{ marginBottom: 16 }}>
             <h2>Your Bag</h2>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className="tag-mono green" title="Twiggy Balance (auto-falls back to Cash on delivery if short)">
+                <Wallet size={12} /> Wallet ₹{walletBalance.toLocaleString('en-IN')}
+              </span>
               <McpParityButton toolName="view_cart" args={{}} onCopied={(msg) => showToast(msg)} />
               {cartCount > 0 && (
                 <button type="button" className="pill-outline pill-sm" onClick={handleShareGroupOrder}>
@@ -2398,6 +2558,9 @@ export default function App() {
         onSaved={(p) => {
           setProfile(p);
           setBrowseCity(p.city);
+          if (typeof p.wallet_balance === 'number' && Number.isFinite(p.wallet_balance)) {
+            setWalletBalance(p.wallet_balance);
+          }
           if (token) api.getContext(token).then(setContext).catch(() => {});
           showToast('Profile saved');
         }}
@@ -2511,9 +2674,15 @@ export default function App() {
         token={token ?? ''}
         confirmationId={payModal.confirmationId}
         amount={payModal.amount}
+        walletBalance={walletBalance}
+        onWalletUpdated={(nextBal) => setWalletBalance(nextBal)}
         onClose={() => setPayModal((p) => ({ ...p, open: false }))}
         onPaid={(confId, paymentIntent) => {
           setPayModal((p) => ({ ...p, open: false }));
+          const serverBal = paymentIntent?.wallet_balance_after ?? paymentIntent?.wallet_balance;
+          if (typeof serverBal === 'number' && Number.isFinite(serverBal)) {
+            setWalletBalance(serverBal);
+          }
           showToast(`Paid via ${paymentIntent.method?.toUpperCase()} (${paymentIntent.reference})`);
           handlePlaceOrder(confId, paymentIntent.id);
         }}

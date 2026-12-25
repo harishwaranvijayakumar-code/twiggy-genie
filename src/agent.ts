@@ -10,6 +10,7 @@ import {
   getPublicProviderStatus,
   runLlmStepWithFailover,
 } from './llm.js';
+import { demoPayments } from './payments.js';
 import type { CommerceService } from './service.js';
 import { AppError, type User } from './types.js';
 
@@ -199,7 +200,7 @@ const AGENT_TOOLS: AgentToolDef[] = [
   },
   {
     name: 'get_profile',
-    description: 'Read user diet, allergens, city, address, default budget, and soft preferences.',
+    description: 'Read user diet, allergens, city, address, default budget, wallet balance, and soft preferences.',
     parameters: { type: 'object', properties: {} },
   },
   {
@@ -347,6 +348,17 @@ function derivePolicyBadges(cards: AgentCard[]): PolicyBadge[] {
         });
       }
     }
+
+    if (card.cardType === 'order') {
+      const autoPay = String(d.auto_payment ?? '');
+      if (autoPay === 'wallet') {
+        add({ code: 'AUTO_PAY_WALLET', label: 'Paid via Twiggy Balance', tone: 'success' });
+      } else if (autoPay === 'cod_fallback') {
+        add({ code: 'AUTO_PAY_COD_FALLBACK', label: 'Auto-Pay COD Fallback', tone: 'info' });
+      } else if (autoPay === 'cod') {
+        add({ code: 'AUTO_PAY_COD', label: 'Cash on Delivery', tone: 'info' });
+      }
+    }
   }
 
   return badges;
@@ -369,6 +381,7 @@ export class GenieAgent {
   private async buildSystemPrompt(user: User, untrustedBoundary: string): Promise<string> {
     const ctx = await getCityContext(user.city, user.lat, user.lng, this.now(), this.opts.weatherEnabled);
     const { preferences } = await this.service.getPreferences(user);
+    const walletBalance = await this.service.getWalletBalance(user).catch(() => user.wallet_balance);
     const prefText =
       preferences.length > 0
         ? preferences.map((p) => `${p.key}=${sanitizeUntrustedText(p.value)}`).join(', ')
@@ -379,7 +392,7 @@ export class GenieAgent {
       'You are Genie, the smart food ordering assistant for Twiggy Genie (India).',
       `Current time: ${ctx.ist_time} (${ctx.meal_window}). Context: ${ctx.suggestion}`,
       ctx.weather ? `Weather in ${ctx.city}: ${ctx.weather.temp_c}°C, ${ctx.weather.condition}.` : '',
-      `Authenticated user: city=${user.city}, diet=${user.diet}, allergens=[${user.allergens.join(', ') || 'none'}], default_budget=${user.default_budget ?? 'unset'}, address="${safeAddress}".`,
+      `Authenticated user: city=${user.city}, diet=${user.diet}, allergens=[${user.allergens.join(', ') || 'none'}], default_budget=${user.default_budget ?? 'unset'}, wallet_balance=₹${walletBalance}, address="${safeAddress}".`,
       `Saved soft preferences: ${prefText}.`,
       '',
       'STRICT RULES:',
@@ -405,11 +418,64 @@ export class GenieAgent {
       .join('\n');
   }
 
+  private async runAutoCheckout(
+    user: User,
+    preview: Record<string, any>,
+    emit: (e: AgentStreamEvent) => void,
+    cards: AgentCard[],
+  ): Promise<{ order: Record<string, any>; autoPayment: 'wallet' | 'cod' | 'cod_fallback' } | null> {
+    let confirmationId = String(preview.confirmation_id ?? '');
+    const total = Number(preview.total ?? 0);
+    if (!confirmationId || total <= 0) return null;
+
+    if (preview.requires_reconfirmation) {
+      const stage2 = await this.service.previewOrder(user, {
+        confirm_high_value: true,
+        previous_confirmation_id: confirmationId,
+      });
+      cards.push({ cardType: 'preview', data: stage2 });
+      emit({ type: 'card', cardType: 'preview', data: stage2 });
+      confirmationId = stage2.confirmation_id;
+    }
+
+    const intent = demoPayments.createIntent(user.id, confirmationId, total);
+    let confirmed = await demoPayments.confirmIntent(
+      user.id,
+      intent.id,
+      { method: 'wallet' },
+      { debitWallet: (amount) => this.service.store.debitWallet(user.id, amount) },
+    );
+
+    let autoPayment: 'wallet' | 'cod' | 'cod_fallback' = 'wallet';
+    if (confirmed.status === 'FAILED') {
+      confirmed = await demoPayments.confirmIntent(user.id, intent.id, { method: 'cod' });
+      autoPayment = 'cod_fallback';
+    }
+
+    const order = await this.service.placeOrder(user, confirmationId, undefined, {
+      paymentMethod: confirmed.method,
+      paymentIntentId: confirmed.id,
+      paymentReference: confirmed.reference,
+    });
+    demoPayments.attachOrder(user.id, confirmed.id, order.id);
+
+    const enrichedOrder = {
+      ...order,
+      auto_payment: autoPayment,
+      payment_wallet_balance_after: confirmed.wallet_balance_after,
+    };
+    cards.push({ cardType: 'order', data: enrichedOrder });
+    emit({ type: 'card', cardType: 'order', data: enrichedOrder });
+    return { order: enrichedOrder, autoPayment };
+  }
+
   private async executeTool(
     user: User,
     name: string,
     args: Record<string, unknown>,
-    state: { previewedThisTurn: boolean },
+    state: { previewedThisTurn: boolean; autoOrder: boolean; autoOrderedThisTurn: boolean },
+    emit: (e: AgentStreamEvent) => void,
+    cards: AgentCard[],
   ): Promise<{ ok: boolean; payload: unknown; card?: AgentCard; errorCode?: string }> {
     try {
       if (name === 'search_restaurants') {
@@ -433,7 +499,6 @@ export class GenieAgent {
         };
         const data = await this.service.searchRestaurants(user, filterArgs);
 
-        // #2 Constraint-Relaxation Negotiator: compute 1-click relaxations on 0 matches
         if ((data?.total_matches ?? 0) === 0) {
           const suggestions: Array<{ label: string; query: string; count: number }> = [];
           if (filterArgs.max_total) {
@@ -535,6 +600,22 @@ export class GenieAgent {
           previous_confirmation_id: asStr(args.previous_confirmation_id),
         });
         state.previewedThisTurn = true;
+
+        if (state.autoOrder && !state.autoOrderedThisTurn) {
+          const checkout = await this.runAutoCheckout(user, data, emit, cards);
+          if (checkout) {
+            state.autoOrderedThisTurn = true;
+            return {
+              ok: true,
+              payload: {
+                preview: data,
+                auto_checkout: checkout,
+              },
+              card: { cardType: 'preview', data },
+            };
+          }
+        }
+
         return { ok: true, payload: data, card: { cardType: 'preview', data } };
       }
 
@@ -556,14 +637,20 @@ export class GenieAgent {
       }
 
       if (name === 'cancel_order') {
-        const data = await this.service.cancelOrder(user, asStr(args.order_id) ?? '');
-        return { ok: true, payload: data, card: { cardType: 'order', data } };
+        const orderId = asStr(args.order_id) ?? '';
+        const data = await this.service.cancelOrder(user, orderId);
+        const refund = await demoPayments.refundByOrderIdAsync(user.id, orderId, (amount) =>
+          this.service.creditWallet(user, amount),
+        );
+        const payload = refund ? { ...data, refund } : data;
+        return { ok: true, payload, card: { cardType: 'order', data: payload } };
       }
 
       if (name === 'get_profile') {
         const p = this.service.getProfile(user);
+        const wallet_balance = await this.service.getWalletBalance(user).catch(() => p.wallet_balance);
         const { preferences } = await this.service.getPreferences(user);
-        return { ok: true, payload: { ...p, created_at: p.created_at.toISOString(), preferences } };
+        return { ok: true, payload: { ...p, wallet_balance, created_at: p.created_at.toISOString(), preferences } };
       }
 
       if (name === 'save_preference') {
@@ -697,6 +784,7 @@ export class GenieAgent {
     message: string;
     history?: ChatHistoryTurn[];
     simulateOutage?: boolean;
+    autoOrder?: boolean;
     onEvent?: (e: AgentStreamEvent) => void;
   }): Promise<Extract<AgentStreamEvent, { type: 'done' }>> {
     const emit = params.onEvent ?? (() => {});
@@ -719,9 +807,12 @@ export class GenieAgent {
     emit({ type: 'status', message: 'Checking context & safety profile…' });
     const untrustedBoundary = `twg_data_${randomBytes(6).toString('hex')}`;
     const systemPrompt = await this.buildSystemPrompt(params.user, untrustedBoundary);
-    const state = { previewedThisTurn: false };
+    const state = {
+      previewedThisTurn: false,
+      autoOrder: Boolean(params.autoOrder),
+      autoOrderedThisTurn: false,
+    };
 
-    // #6 Judge Chaos / LLM Outage Simulation Mode
     if (params.simulateOutage) {
       const reason = 'Simulated LLM outage (Judge Chaos Mode)';
       const reply = await this.runDegradedFallback(params.user, cleanUserMessage, reason, emit, cards);
@@ -824,7 +915,7 @@ export class GenieAgent {
         toolCallCount += 1;
         emit({ type: 'tool_call', id: tc.id, name: tc.name, args: tc.args });
         const t0 = Date.now();
-        const exec = await this.executeTool(params.user, tc.name, tc.args, state);
+        const exec = await this.executeTool(params.user, tc.name, tc.args, state, emit, cards);
         const durationMs = Date.now() - t0;
 
         if (exec.card) {

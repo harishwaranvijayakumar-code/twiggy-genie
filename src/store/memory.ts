@@ -1,5 +1,6 @@
 import {
   AppError,
+  DEFAULT_WALLET_BALANCE,
   type CartRecord,
   type CommerceStore,
   type ConfirmationRecord,
@@ -9,7 +10,7 @@ import {
   type PlaceOrderInput,
   type Restaurant,
   type User,
-  type UserPreference
+  type UserPreference,
 } from '../types.js';
 
 export class MemoryStore implements CommerceStore {
@@ -64,7 +65,7 @@ export class MemoryStore implements CommerceStore {
   }
 
   async createUser(user: User): Promise<User> {
-    const email = user.email.toLowerCase();
+    const email = user.email.trim().toLowerCase();
     if (this.usersByEmail.has(email)) {
       throw new AppError({
         status: 409,
@@ -72,14 +73,22 @@ export class MemoryStore implements CommerceStore {
         message: 'An account with this email already exists.',
       });
     }
-    const stored = { ...structuredClone(user), email };
+    const walletBalance =
+      typeof user.wallet_balance === 'number' && Number.isFinite(user.wallet_balance)
+        ? Math.max(0, Math.round(user.wallet_balance))
+        : DEFAULT_WALLET_BALANCE;
+    const stored: User = {
+      ...structuredClone(user),
+      email,
+      wallet_balance: walletBalance,
+    };
     this.users.set(stored.id, stored);
     this.usersByEmail.set(email, stored.id);
     return structuredClone(stored);
   }
 
   async findUserByEmail(email: string): Promise<User | null> {
-    const id = this.usersByEmail.get(email.toLowerCase());
+    const id = this.usersByEmail.get(email.trim().toLowerCase());
     if (!id) return null;
     const u = this.users.get(id);
     return u ? structuredClone(u) : null;
@@ -98,6 +107,50 @@ export class MemoryStore implements CommerceStore {
     if (!u) return null;
     Object.assign(u, structuredClone(patch));
     return structuredClone(u);
+  }
+
+  async getWalletBalance(userId: string): Promise<number> {
+    const u = this.users.get(userId);
+    if (!u) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    return u.wallet_balance;
+  }
+
+  async debitWallet(userId: string, amount: number): Promise<number | null> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        message: 'Wallet debit amount must be a non-negative number.',
+      });
+    }
+    const amt = Math.round(amount);
+    const u = this.users.get(userId);
+    if (!u) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    if (amt === 0) return u.wallet_balance;
+    if (u.wallet_balance < amt) return null;
+    u.wallet_balance -= amt;
+    return u.wallet_balance;
+  }
+
+  async creditWallet(userId: string, amount: number): Promise<number> {
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        message: 'Wallet credit amount must be a non-negative number.',
+      });
+    }
+    const amt = Math.round(amount);
+    const u = this.users.get(userId);
+    if (!u) {
+      throw new AppError({ status: 404, code: 'USER_NOT_FOUND', message: 'User not found.' });
+    }
+    u.wallet_balance += amt;
+    return u.wallet_balance;
   }
 
   async saveToken(tokenHash: string, userId: string, expiresAt: Date): Promise<void> {
@@ -196,6 +249,20 @@ export class MemoryStore implements CommerceStore {
         message: 'Confirmation ID not found for this user. Call preview_order first.',
       });
     }
+
+    // Check already-used confirmation before cart state so replays return 409 instead of EMPTY_CART
+    if (conf.used_at) {
+      if (input.idempotencyKey) {
+        const existing = await this.findOrderByIdempotency(input.userId, input.idempotencyKey);
+        if (existing) return { order: existing, replayed: true };
+      }
+      throw new AppError({
+        status: 409,
+        code: 'CONFIRMATION_ALREADY_USED',
+        message: 'Confirmation ID has already been used.',
+      });
+    }
+
     const cart = await this.getCart(input.userId);
     if (!cart.restaurant_id || cart.items.length === 0) {
       throw new AppError({ status: 400, code: 'EMPTY_CART', message: 'Cart is empty.' });
@@ -213,12 +280,26 @@ export class MemoryStore implements CommerceStore {
     const computed = input.validateSnapshot({ user, cart, restaurant, dishesById, confirmation: conf });
 
     conf.used_at = input.now;
+    for (const c of this.confirmations.values()) {
+      if (
+        c.user_id === input.userId &&
+        c.confirmation_id !== conf.confirmation_id &&
+        !c.used_at &&
+        c.expires_at > input.now
+      ) {
+        c.expires_at = new Date(input.now.getTime() - 1000);
+      }
+    }
+
     const order: OrderRecord = {
       id: input.newOrderId,
       user_id: input.userId,
       restaurant_id: restaurant.id,
       confirmation_id: conf.confirmation_id,
       idempotency_key: input.idempotencyKey ?? null,
+      payment_method: input.paymentMethod ?? null,
+      payment_intent_id: input.paymentIntentId ?? null,
+      payment_reference: input.paymentReference ?? null,
       items: computed.items,
       subtotal: computed.subtotal,
       gst: computed.gst,
@@ -258,11 +339,30 @@ export class MemoryStore implements CommerceStore {
   ): Promise<OrderRecord | null> {
     const o = this.orders.get(orderId);
     if (!o || o.user_id !== userId) return null;
+
+    if (status === 'CANCELLED') {
+      if (o.status !== 'PLACED' && o.status !== 'ACCEPTED') {
+        throw new AppError({
+          status: 409,
+          code: 'ORDER_NOT_CANCELLABLE',
+          message: `Order ${orderId} cannot be cancelled in status ${o.status}.`,
+          details: { status: o.status },
+        });
+      }
+      o.status = 'CANCELLED';
+      o.cancelled_at = cancelledAt ?? o.cancelled_at ?? new Date();
+      return structuredClone(o);
+    }
+
+    if (o.status === 'CANCELLED' || o.status === 'DELIVERED') {
+      return structuredClone(o);
+    }
+
     o.status = status;
     if (cancelledAt) o.cancelled_at = cancelledAt;
     return structuredClone(o);
   }
-  
+
   async getPreferences(userId: string): Promise<UserPreference[]> {
     const map = this.preferences.get(userId);
     if (!map) return [];

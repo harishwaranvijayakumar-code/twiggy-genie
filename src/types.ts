@@ -1,6 +1,9 @@
+export const DEFAULT_WALLET_BALANCE = 2500;
+
 export type Diet = 'jain' | 'veg' | 'eggetarian' | 'nonveg';
 export type VegType = 'veg' | 'egg' | 'nonveg';
 export type City = 'Bengaluru' | 'Chennai' | 'Delhi' | 'Hyderabad' | 'Mumbai' | 'Pune';
+export type PaymentMethod = 'upi' | 'card' | 'wallet' | 'cod';
 export type OrderStatus =
   | 'PLACED'
   | 'ACCEPTED'
@@ -83,6 +86,7 @@ export interface User {
   diet: Diet;
   allergens: string[];
   default_budget: number | null;
+  wallet_balance: number;
   is_eval: boolean;
   is_guest: boolean;
   created_at: Date;
@@ -134,6 +138,9 @@ export interface OrderRecord {
   restaurant_id: string;
   confirmation_id: string | null;
   idempotency_key: string | null;
+  payment_method?: PaymentMethod | null;
+  payment_intent_id?: string | null;
+  payment_reference?: string | null;
   items: OrderItemSnapshot[];
   subtotal: number;
   gst: number;
@@ -177,6 +184,9 @@ export interface PlaceOrderInput {
   userId: string;
   confirmationId: string;
   idempotencyKey?: string;
+  paymentMethod?: PaymentMethod | null;
+  paymentIntentId?: string | null;
+  paymentReference?: string | null;
   newOrderId: string;
   now: Date;
   validateSnapshot: (ctx: {
@@ -219,6 +229,10 @@ export interface CommerceStore {
     id: string,
     patch: Partial<Pick<User, 'name' | 'address' | 'city' | 'lat' | 'lng' | 'diet' | 'allergens' | 'default_budget'>>,
   ): Promise<User | null>;
+
+  getWalletBalance(userId: string): Promise<number>;
+  debitWallet(userId: string, amount: number): Promise<number | null>;
+  creditWallet(userId: string, amount: number): Promise<number>;
 
   saveToken(tokenHash: string, userId: string, expiresAt: Date): Promise<void>;
   findUserByTokenHash(tokenHash: string, now: Date): Promise<User | null>;

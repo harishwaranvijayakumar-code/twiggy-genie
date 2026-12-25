@@ -8,6 +8,7 @@ import { AppError, type User } from './types.js';
 
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
 const CityEnum = z.enum(['Bengaluru', 'Chennai', 'Delhi', 'Hyderabad', 'Mumbai', 'Pune']);
+const PaymentMethodEnum = z.enum(['upi', 'card', 'wallet', 'cod']);
 const OrderStatusEnum = z.enum([
   'PLACED',
   'ACCEPTED',
@@ -118,6 +119,9 @@ const OrderOutputShape = {
   restaurant_id: z.string(),
   confirmation_id: z.string().nullable(),
   idempotency_key: z.string().nullable(),
+  payment_method: PaymentMethodEnum.nullable().optional(),
+  payment_intent_id: z.string().nullable().optional(),
+  payment_reference: z.string().nullable().optional(),
   items: z.array(OrderItemSnapshotSchema),
   subtotal: z.number(),
   gst: z.number(),
@@ -418,7 +422,7 @@ export function createTwiggyMcpServer(
     'get_profile',
     {
       title: 'Get User Profile',
-      description: 'Read the authenticated user diet, allergen restrictions, city, delivery address, and default budget.',
+      description: 'Read the authenticated user diet, allergen restrictions, city, delivery address, default budget, and wallet balance.',
       inputSchema: {},
       outputSchema: {
         id: z.string(),
@@ -431,6 +435,7 @@ export function createTwiggyMcpServer(
         diet: DietEnum,
         allergens: z.array(z.string()),
         default_budget: z.number().nullable(),
+        wallet_balance: z.number(),
         is_eval: z.boolean(),
         is_guest: z.boolean(),
         created_at: z.string(),

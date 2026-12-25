@@ -82,6 +82,22 @@ const NutritionSortEnum = z.enum([
   'rating_desc',
 ]);
 
+const TasteMemoryPatchSchema = z.object({
+  preferred_spice_min: z.number().int().min(0).max(5).nullable().optional(),
+  preferred_spice_max: z.number().int().min(0).max(5).nullable().optional(),
+  liked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+  disliked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+  liked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+  disliked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+  favorite_dish_ids: z.array(z.string().regex(/^D\d{4}$/)).max(12).optional(),
+  notes: z.string().trim().max(200).nullable().optional(),
+});
+
+const SubmitReviewSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  text: z.string().trim().max(400).optional(),
+});
+
 const BLOCKED_PAYMENT_STATUSES = new Set([
   'FAILED',
   'PENDING',
@@ -689,6 +705,39 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
         limit: toOptionalNum(q.limit),
       }),
     );
+  });
+
+  // --- Batch 3: Taste Memory Profile ---
+  app.get('/api/taste-memory', requireAuth, requireScope('catalog:read'), (req, res) => {
+    res.json(service.batch3.getTasteMemory(req.user!));
+  });
+
+  app.patch('/api/taste-memory', orderLimit, requireAuth, requireScope('cart:write'), (req, res) => {
+    const body = TasteMemoryPatchSchema.parse(req.body ?? {});
+    res.json(service.batch3.updateTasteMemory(req.user!, body));
+  });
+
+  // --- Batch 3: Order Reviews & Sentiment Analysis ---
+  app.get('/api/reviews', requireAuth, requireScope('catalog:read'), (req, res) => {
+    const rawRestId = toOptionalStr(req.query.restaurant_id);
+    const restaurantId = rawRestId ? RestaurantIdSchema.parse(rawRestId) : undefined;
+    res.json(service.batch3.listReviews(req.user!, restaurantId));
+  });
+
+  app.post('/api/orders/:id/review', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
+    const body = SubmitReviewSchema.parse(req.body ?? {});
+    res.status(201).json(
+      await service.batch3.submitOrderReview(req.user!, {
+        order_id: String(req.params.id),
+        rating: body.rating,
+        text: body.text,
+      }),
+    );
+  });
+
+  // --- Batch 3: Personal Order & Spend Analytics ---
+  app.get('/api/analytics/orders', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    res.json(await service.batch3.getOrderAnalytics(req.user!));
   });
 
   app.get('/api/restaurants', requireAuth, requireScope('catalog:read'), async (req, res) => {

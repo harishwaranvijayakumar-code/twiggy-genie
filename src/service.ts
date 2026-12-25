@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Batch1Features } from './batch1.js';
 import { Batch2Features } from './batch2.js';
+import { Batch3Features } from './batch3.js';
 import {
   CITY_CENTROIDS,
   HIGH_VALUE_THRESHOLD,
@@ -236,13 +237,14 @@ function sanitizeCustomization(
     const trimmed = sanitizeUntrustedText(raw.notes).slice(0, 200);
     const noteAllergenHits = findUnnegatedAllergenInNotes(trimmed, userAllergens);
     if (noteAllergenHits.length > 0) {
-      const reason = `Cooking notes reference blocked allergen(s): ${noteAllergenHits.join(', ')}.`;
+      const uniqueHits = [...new Set(noteAllergenHits)];
+      const reason = `Cooking notes reference blocked allergen(s): ${uniqueHits.join(', ')}.`;
       onBlock?.('ALLERGEN_IN_NOTES', reason);
       throw new AppError({
         status: 422,
         code: 'ALLERGEN_IN_NOTES',
         message: reason,
-        details: { allergens: noteAllergenHits },
+        details: { allergens: uniqueHits },
       });
     }
     clean.notes = trimmed || undefined;
@@ -253,6 +255,7 @@ function sanitizeCustomization(
 export class CommerceService {
   readonly batch1: Batch1Features;
   readonly batch2: Batch2Features;
+  readonly batch3: Batch3Features;
   private readonly now: () => Date;
   private weatherEnabled: boolean;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
@@ -269,6 +272,7 @@ export class CommerceService {
     this.weatherEnabled = opts.weatherEnabled ?? true;
     this.batch1 = new Batch1Features(this, () => this.now());
     this.batch2 = new Batch2Features(this, () => this.now(), () => this.weatherEnabled);
+    this.batch3 = new Batch3Features(this, () => this.now());
   }
 
   setWeatherEnabled(enabled: boolean): void {
@@ -1028,7 +1032,6 @@ export class CommerceService {
       await this.store.removeCartItem(user.id, id);
       this.cartCustomizations.delete(this.custKey(user.id, id));
     } else {
-      // Validate customizations before mutating the cart in DB.
       let cleanCust: DishCustomization | undefined;
       if (customizations) {
         const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
@@ -1379,7 +1382,6 @@ export class CommerceService {
       warnings.push('HIGH_VALUE_ORDER_ABOVE_2000');
     }
 
-    // Bind customizations directly into cart_hash so post-preview edits invalidate confirmation IDs.
     const cart_hash = canonicalJsonHash({
       restaurant_id: restaurant.id,
       items: items.map((i) => ({

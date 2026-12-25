@@ -43,6 +43,12 @@ export const MCP_TOOL_MANIFEST: ReadonlyArray<McpToolManifestEntry> = [
   { name: 'get_context_recommendations', required_scope: 'catalog:read', description: 'Return weather- and IST meal-window-aware dish recommendations with rain ETA buffer and score breakdown.' },
   { name: 'compare_options', required_scope: 'catalog:read', description: 'Compare 2–5 dishes or 2–5 restaurants side by side with safe winner badges and deltas.' },
   { name: 'get_collections', required_scope: 'catalog:read', description: 'List all 8 context-boosted meal collections or fetch dishes for a specific collection slug.' },
+  // Batch 3 tools
+  { name: 'get_taste_memory', required_scope: 'catalog:read', description: 'Return the user non-safety taste memory profile (spice range, liked/disliked cuisines and ingredients, favorites, notes).' },
+  { name: 'update_taste_memory', required_scope: 'cart:write', description: 'Update non-safety taste memory preferences (never overrides diet or allergen safety).' },
+  { name: 'submit_order_review', required_scope: 'cart:write', description: 'Submit a 1–5 star rating and optional text review for an order with deterministic sentiment analysis.' },
+  { name: 'list_reviews', required_scope: 'catalog:read', description: 'List submitted order reviews and average rating/sentiment, optionally filtered by restaurant_id.' },
+  { name: 'get_order_analytics', required_scope: 'catalog:read', description: 'Return personal order and spend analytics (monthly spend, top cuisines/restaurants/dishes, peak IST window, cancellation rate).' },
 ];
 
 export const MCP_MANIFEST_SHA256 = createHash('sha256')
@@ -165,7 +171,7 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
 
   const server = new McpServer({
     name: 'twiggy-genie',
-    version: '1.2.0',
+    version: '1.3.0',
   });
 
   server.tool(
@@ -600,6 +606,72 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
         slug
           ? service.batch2.getCollection(user, slug, params)
           : service.batch2.listCollections(user, params),
+      ),
+  );
+
+  // --- Batch 3 Tools ---
+  server.tool(
+    'get_taste_memory',
+    'Return the authenticated user non-safety taste memory profile (spice range, liked/disliked cuisines and ingredients, favorites, notes).',
+    {},
+    async () =>
+      runWithScope('get_taste_memory', 'catalog:read', async () =>
+        service.batch3.getTasteMemory(user),
+      ),
+  );
+
+  server.tool(
+    'update_taste_memory',
+    'Update non-safety taste memory preferences (never overrides diet or allergen safety checks).',
+    {
+      preferred_spice_min: z.number().int().min(0).max(5).nullable().optional(),
+      preferred_spice_max: z.number().int().min(0).max(5).nullable().optional(),
+      liked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+      disliked_cuisines: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+      liked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+      disliked_ingredients: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
+      favorite_dish_ids: z.array(z.string().regex(/^D\d{4}$/)).max(12).optional(),
+      notes: z.string().trim().max(200).nullable().optional(),
+    },
+    async (args) =>
+      runWithScope('update_taste_memory', 'cart:write', async () =>
+        service.batch3.updateTasteMemory(user, args),
+      ),
+  );
+
+  server.tool(
+    'submit_order_review',
+    'Submit a 1–5 star rating and optional text review for an order with deterministic sentiment analysis.',
+    {
+      order_id: z.string().min(1),
+      rating: z.number().int().min(1).max(5),
+      text: z.string().trim().max(400).optional(),
+    },
+    async (args) =>
+      runWithScope('submit_order_review', 'cart:write', async () =>
+        service.batch3.submitOrderReview(user, args),
+      ),
+  );
+
+  server.tool(
+    'list_reviews',
+    'List submitted order reviews and average rating/sentiment, optionally filtered by restaurant_id.',
+    {
+      restaurant_id: z.string().regex(/^R\d{3}$/).optional(),
+    },
+    async ({ restaurant_id }) =>
+      runWithScope('list_reviews', 'catalog:read', async () =>
+        service.batch3.listReviews(user, restaurant_id),
+      ),
+  );
+
+  server.tool(
+    'get_order_analytics',
+    'Get personal order and spend analytics (monthly spend, top cuisines, restaurants, dishes, peak IST window, cancellation rate).',
+    {},
+    async () =>
+      runWithScope('get_order_analytics', 'catalog:read', async () =>
+        service.batch3.getOrderAnalytics(user),
       ),
   );
 

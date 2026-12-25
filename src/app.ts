@@ -43,6 +43,23 @@ export interface CreateAppOptions {
 const DietEnum = z.enum(['jain', 'veg', 'eggetarian', 'nonveg']);
 const McpScopeEnum = z.enum(['catalog:read', 'cart:write', 'order:write']);
 
+const AddressTagEnum = z.enum(['HOME', 'OFFICE', 'PG_HOSTEL', 'FRIENDS_PLACE', 'OTHER']);
+const DropOffPresetEnum = z.enum([
+  'HAND_TO_ME',
+  'LEAVE_AT_DOOR',
+  'LEAVE_WITH_SECURITY',
+  'GATE_DROP_OFF',
+  'CALL_ON_ARRIVAL',
+]);
+const TipConfigSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('none') }),
+  z.object({ mode: z.literal('flat'), amount: z.number().int().min(1).max(500) }),
+  z.object({ mode: z.literal('percent'), percent: z.number().int().min(1).max(25) }),
+]);
+const MembershipPlanEnum = z.enum(['FREE', 'ONE_LITE', 'ONE', 'ONE_BLCK']);
+const RestaurantIdSchema = z.string().regex(/^R\d{3}$/, 'Expected restaurant ID format like R001');
+const MonthKeySchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use YYYY-MM format (e.g. 2026-12)');
+
 const BLOCKED_PAYMENT_STATUSES = new Set([
   'FAILED',
   'PENDING',
@@ -102,6 +119,46 @@ const ProfilePatchSchema = z.object({
   diet: DietEnum.optional(),
   allergens: z.array(z.string()).optional(),
   default_budget: z.number().int().positive().max(100_000).nullable().optional(),
+});
+
+const EcoPrefsSchema = z.object({
+  cutlery_opt_out: z.boolean().optional(),
+  drop_off_preset: DropOffPresetEnum.optional(),
+  drop_off_note: z.string().trim().max(140).nullable().optional(),
+  tip: TipConfigSchema.optional(),
+});
+
+const CreateAddressSchema = z.object({
+  tag: AddressTagEnum.default('HOME'),
+  label: z.string().trim().min(1).max(40),
+  address: z.string().trim().min(3).max(240),
+  landmark: z.string().trim().max(120).optional(),
+  city: z.string().min(1),
+  lat: z.number().finite().min(-90).max(90).optional(),
+  lng: z.number().finite().min(-180).max(180).optional(),
+  set_active: z.boolean().optional(),
+  preferences: EcoPrefsSchema.optional(),
+});
+
+const UpdateAddressSchema = z.object({
+  tag: AddressTagEnum.optional(),
+  label: z.string().trim().min(1).max(40).optional(),
+  address: z.string().trim().min(3).max(240).optional(),
+  landmark: z.string().trim().max(120).nullable().optional(),
+  city: z.string().min(1).optional(),
+  lat: z.number().finite().min(-90).max(90).optional(),
+  lng: z.number().finite().min(-180).max(180).optional(),
+});
+
+const SubscribeMembershipSchema = z.object({
+  plan_id: MembershipPlanEnum,
+  auto_renew: z.boolean().default(false),
+});
+
+const CheckoutQuoteSchema = z.object({
+  surge_fee: z.number().finite().min(0).max(200).optional(),
+  include_platform_fee: z.boolean().optional(),
+  address_id: z.string().trim().min(1).max(40).optional(),
 });
 
 const AddCartSchema = z.object({
@@ -378,8 +435,8 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   // --- Scoped MCP Token Management (session token only to prevent privilege escalation) ---
-  app.get('/api/mcp/tokens', requireAuth, requireSessionToken, (_req, res) => {
-    res.json(service.listScopedMcpTokens(_req.user!));
+  app.get('/api/mcp/tokens', requireAuth, requireSessionToken, (req, res) => {
+    res.json(service.listScopedMcpTokens(req.user!));
   });
 
   app.post('/api/mcp/tokens', authLimit, requireAuth, requireSessionToken, async (req, res) => {
@@ -417,6 +474,65 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     res.json(await service.updateProfile(req.user!, body));
   });
 
+  // --- Batch 1: Saved Multi-Address Book ---
+  app.get('/api/addresses', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const rawRestId = typeof req.query.restaurant_id === 'string' ? req.query.restaurant_id.trim() : '';
+    const restaurantId = rawRestId ? RestaurantIdSchema.parse(rawRestId) : undefined;
+    res.json(await service.batch1.listAddresses(req.user!, restaurantId));
+  });
+
+  app.post('/api/addresses', orderLimit, requireAuth, requireSessionToken, async (req, res) => {
+    const body = CreateAddressSchema.parse(req.body);
+    res.status(201).json(await service.batch1.createAddress(req.user!, body));
+  });
+
+  app.patch('/api/addresses/:id', orderLimit, requireAuth, requireSessionToken, async (req, res) => {
+    const body = UpdateAddressSchema.parse(req.body);
+    res.json(await service.batch1.updateAddress(req.user!, String(req.params.id), body));
+  });
+
+  app.delete('/api/addresses/:id', orderLimit, requireAuth, requireSessionToken, async (req, res) => {
+    res.json(await service.batch1.deleteAddress(req.user!, String(req.params.id)));
+  });
+
+  app.post('/api/addresses/:id/activate', orderLimit, requireAuth, requireSessionToken, async (req, res) => {
+    res.json(await service.batch1.activateAddress(req.user!, String(req.params.id)));
+  });
+
+  // --- Batch 1: Eco & Delivery Preferences (per address; accepts "active" or ADR-*) ---
+  app.get('/api/addresses/:id/preferences', requireAuth, requireScope('catalog:read'), (req, res) => {
+    const addressId = String(req.params.id);
+    res.json({
+      address_id: addressId,
+      preferences: service.batch1.getDeliveryPreferences(req.user!, addressId),
+    });
+  });
+
+  app.put('/api/addresses/:id/preferences', orderLimit, requireAuth, requireScope('cart:write'), (req, res) => {
+    const body = EcoPrefsSchema.parse(req.body ?? {});
+    res.json(service.batch1.updateDeliveryPreferences(req.user!, String(req.params.id), body));
+  });
+
+  // --- Batch 1: Twiggy One Membership Simulator & Monthly Savings Counter ---
+  app.get('/api/membership', requireAuth, requireScope('catalog:read'), (req, res) => {
+    res.json(service.batch1.getMembershipStatus(req.user!));
+  });
+
+  app.get('/api/membership/savings', requireAuth, requireScope('catalog:read'), (req, res) => {
+    const rawMonth = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const month = rawMonth ? MonthKeySchema.parse(rawMonth) : undefined;
+    res.json(service.batch1.getMonthlySavings(req.user!, month));
+  });
+
+  app.post('/api/membership/subscribe', orderLimit, requireAuth, requireSessionToken, (req, res) => {
+    const body = SubscribeMembershipSchema.parse(req.body);
+    res.json(service.batch1.subscribeMembership(req.user!, body.plan_id, body.auto_renew));
+  });
+
+  app.post('/api/membership/cancel', orderLimit, requireAuth, requireSessionToken, (req, res) => {
+    res.json(service.batch1.cancelMembership(req.user!));
+  });
+
   app.get('/api/context', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const ctx = await getCityContext(req.user!.city, req.user!.lat, req.user!.lng, new Date(), opts.weatherEnabled ?? true);
     res.json({
@@ -431,7 +547,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       city: typeof q.city === 'string' ? q.city : undefined,
       cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
       query: typeof q.query === 'string' ? q.query : undefined,
-      diet: typeof q.diet === 'string' ? DietEnum.parse(q.diet) : undefined,
+      diet: typeof q.diet === 'string' && q.diet.length > 0 ? DietEnum.parse(q.diet) : undefined,
       jain: q.jain === 'true',
       min_spice: toOptionalNum(q.min_spice),
       max_spice: toOptionalNum(q.max_spice),
@@ -461,6 +577,12 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   app.get('/api/cart', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(await service.viewCart(req.user!));
+  });
+
+  // --- Batch 1: Cart Checkout Quote (Membership + Surge Waiver + Tip + Coins) ---
+  app.post('/api/cart/quote', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const body = CheckoutQuoteSchema.parse(req.body ?? {});
+    res.json(await service.batch1.getCheckoutQuote(req.user!, body));
   });
 
   app.post('/api/cart/items', requireAuth, requireScope('cart:write'), async (req, res) => {
@@ -701,11 +823,26 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       };
     }
 
+    const preOrderQuote = await service.batch1.getCheckoutQuote(req.user!).catch(() => null);
+
     const order = await service.placeOrder(req.user!, body.confirmation_id, idemKey, paymentMeta);
     if (body.payment_intent_id && !order.replayed) {
       demoPayments.attachOrder(req.user!.id, body.payment_intent_id, order.id);
     }
-    res.status(order.replayed ? 200 : 201).json(order);
+
+    const subtotalMatches =
+      preOrderQuote !== null &&
+      Math.round(preOrderQuote.subtotal * 100) === Math.round(order.subtotal * 100);
+    const savingsEntry =
+      !order.replayed && subtotalMatches && preOrderQuote.subtotal > 0
+        ? service.batch1.recordOrderSavings(req.user!, order.id, preOrderQuote)
+        : null;
+
+    res.status(order.replayed ? 200 : 201).json({
+      ...order,
+      ...(savingsEntry ? { savings_recorded: savingsEntry } : {}),
+      ...(preOrderQuote ? { delivery_preferences: preOrderQuote.delivery_preferences } : {}),
+    });
   });
 
   app.get('/api/orders', requireAuth, requireScope('catalog:read'), async (req, res) => {

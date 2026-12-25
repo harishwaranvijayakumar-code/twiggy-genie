@@ -28,6 +28,11 @@ export const MCP_TOOL_MANIFEST: ReadonlyArray<{
   { name: 'create_standing_order', scope: 'cart:write', description: 'Save a dry-run-only recurring meal intent.' },
   { name: 'list_standing_orders', scope: 'catalog:read', description: 'List saved recurring meal schedules.' },
   { name: 'run_standing_order_dry_run', scope: 'catalog:read', description: 'Evaluate standing order against live menus without auto-placing.' },
+  { name: 'list_addresses', scope: 'catalog:read', description: 'List saved delivery addresses with optional ETA impact preview.' },
+  { name: 'get_delivery_preferences', scope: 'catalog:read', description: 'Read cutlery opt-out, drop-off preset, and tip config for an address.' },
+  { name: 'update_eco_preferences', scope: 'cart:write', description: 'Update cutlery opt-out, drop-off preset, note, or tip preset for an address.' },
+  { name: 'get_membership_status', scope: 'catalog:read', description: 'Check Twiggy One plan, perks, coin balance, and monthly savings.' },
+  { name: 'get_checkout_quote', scope: 'catalog:read', description: 'Preview Twiggy One fee waivers, tip, cashback coins, and adjusted total.' },
 ];
 
 export const MCP_MANIFEST_SHA256 = createHash('sha256')
@@ -44,6 +49,20 @@ const OrderStatusEnum = z.enum([
   'OUT_FOR_DELIVERY',
   'DELIVERED',
   'CANCELLED',
+]);
+
+const AddressIdSchema = z.string().trim().min(1).max(40);
+const DropOffPresetEnum = z.enum([
+  'HAND_TO_ME',
+  'LEAVE_AT_DOOR',
+  'LEAVE_WITH_SECURITY',
+  'GATE_DROP_OFF',
+  'CALL_ON_ARRIVAL',
+]);
+const TipConfigSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('none') }),
+  z.object({ mode: z.literal('flat'), amount: z.number().int().min(1).max(500) }),
+  z.object({ mode: z.literal('percent'), percent: z.number().int().min(1).max(25) }),
 ]);
 
 const AdvisorySchema = z.object({
@@ -636,6 +655,91 @@ export function createTwiggyMcpServer(
         const result = await service.dryRunStandingOrder(user, schedule_id);
         return { ...result };
       }),
+  );
+
+  // 17. list_addresses (catalog:read)
+  server.registerTool(
+    'list_addresses',
+    {
+      title: 'List Saved Addresses',
+      description: "List saved addresses (Home, Office, PG/Hostel, Friend's Place) with ETA delta vs active address.",
+      inputSchema: {
+        restaurant_id: z.string().regex(/^R\d{3}$/).optional(),
+      },
+    },
+    async ({ restaurant_id }) =>
+      runScopedTool(scoped('list_addresses', 'catalog:read'), async () => ({
+        ...(await service.batch1.listAddresses(user, restaurant_id)),
+      })),
+  );
+
+  // 18. get_delivery_preferences (catalog:read)
+  server.registerTool(
+    'get_delivery_preferences',
+    {
+      title: 'Get Eco & Delivery Preferences',
+      description: 'Return cutlery opt-out, contactless/gate drop-off preset, and partner tip config for an address.',
+      inputSchema: {
+        address_id: AddressIdSchema.default('active'),
+      },
+    },
+    async ({ address_id }) =>
+      runScopedTool(scoped('get_delivery_preferences', 'catalog:read'), async () => ({
+        address_id,
+        preferences: service.batch1.getDeliveryPreferences(user, address_id),
+      })),
+  );
+
+  // 19. update_eco_preferences (cart:write)
+  server.registerTool(
+    'update_eco_preferences',
+    {
+      title: 'Update Eco & Delivery Preferences',
+      description: 'Update cutlery opt-out, drop-off preset, sanitized note, or delivery partner tip (₹10/₹20/₹50 or %) for an address.',
+      inputSchema: {
+        address_id: AddressIdSchema.default('active'),
+        cutlery_opt_out: z.boolean().optional(),
+        drop_off_preset: DropOffPresetEnum.optional(),
+        drop_off_note: z.string().trim().max(140).nullable().optional(),
+        tip: TipConfigSchema.optional(),
+      },
+    },
+    async ({ address_id, ...patch }) =>
+      runScopedTool(scoped('update_eco_preferences', 'cart:write'), async () => ({
+        ...service.batch1.updateDeliveryPreferences(user, address_id, patch),
+      })),
+  );
+
+  // 20. get_membership_status (catalog:read)
+  server.registerTool(
+    'get_membership_status',
+    {
+      title: 'Get Twiggy One Membership & Savings',
+      description: 'View active Twiggy One plan, perks, cashback coin balance, and running monthly savings.',
+      inputSchema: {},
+    },
+    async () =>
+      runScopedTool(scoped('get_membership_status', 'catalog:read'), async () => ({
+        ...service.batch1.getMembershipStatus(user),
+      })),
+  );
+
+  // 21. get_checkout_quote (catalog:read)
+  server.registerTool(
+    'get_checkout_quote',
+    {
+      title: 'Get Checkout Quote with Membership & Tip',
+      description: 'Simulate Twiggy One free-delivery threshold, surge waiver, bonus cashback coins, and delivery tip on the current cart.',
+      inputSchema: {
+        surge_fee: z.number().finite().min(0).max(200).optional(),
+        include_platform_fee: z.boolean().optional(),
+        address_id: AddressIdSchema.optional(),
+      },
+    },
+    async (args) =>
+      runScopedTool(scoped('get_checkout_quote', 'catalog:read'), async () => ({
+        ...(await service.batch1.getCheckoutQuote(user, args)),
+      })),
   );
 
   return server;

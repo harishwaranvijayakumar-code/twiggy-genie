@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { Batch1Features } from './batch1.js';
 import {
   CITY_CENTROIDS,
   HIGH_VALUE_THRESHOLD,
@@ -248,6 +249,7 @@ function sanitizeCustomization(
 }
 
 export class CommerceService {
+  readonly batch1: Batch1Features;
   private readonly now: () => Date;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
   private readonly cartCustomizations = new Map<string, DishCustomization>();
@@ -260,6 +262,7 @@ export class CommerceService {
     private readonly opts: ServiceOptions,
   ) {
     this.now = opts.now ?? (() => new Date());
+    this.batch1 = new Batch1Features(this, () => this.now());
   }
 
   private custKey(userId: string, dishId: string) {
@@ -645,8 +648,28 @@ export class CommerceService {
     },
   ) {
     const updates: Parameters<CommerceStore['updateUserProfile']>[1] = {};
-    if (patch.name !== undefined) updates.name = sanitizeUntrustedText(patch.name);
-    if (patch.address !== undefined) updates.address = sanitizeUntrustedText(patch.address);
+    if (patch.name !== undefined) {
+      const cleanName = sanitizeUntrustedText(patch.name).trim();
+      if (!cleanName) {
+        throw new AppError({
+          status: 400,
+          code: 'INVALID_PROFILE',
+          message: 'Name cannot be empty.',
+        });
+      }
+      updates.name = cleanName;
+    }
+    if (patch.address !== undefined) {
+      const cleanAddr = sanitizeUntrustedText(patch.address).trim();
+      if (cleanAddr.length < 3) {
+        throw new AppError({
+          status: 400,
+          code: 'INVALID_PROFILE',
+          message: 'Address must be at least 3 characters.',
+        });
+      }
+      updates.address = cleanAddr;
+    }
     if (patch.city !== undefined) {
       const city = requireCity(patch.city);
       updates.city = city;
@@ -959,13 +982,18 @@ export class CommerceService {
 
     await this.store.setCartItem(user.id, restaurant.id, dish.id, nextQty);
     if (Object.keys(cleanCust).length > 0) {
+      const key = this.custKey(user.id, dish.id);
       const merged: DishCustomization = {
-        ...this.cartCustomizations.get(this.custKey(user.id, dish.id)),
+        ...this.cartCustomizations.get(key),
         ...cleanCust,
       };
       if (merged.modifiers && merged.modifiers.length === 0) delete merged.modifiers;
       if (!merged.notes) delete merged.notes;
-      this.cartCustomizations.set(this.custKey(user.id, dish.id), merged);
+      if (Object.keys(merged).length === 0) {
+        this.cartCustomizations.delete(key);
+      } else {
+        this.cartCustomizations.set(key, merged);
+      }
     }
     await this.store.invalidateConfirmations(user.id, this.now());
 
@@ -983,17 +1011,18 @@ export class CommerceService {
       });
     }
     const cart = await this.store.getCart(user.id);
-    if (!cart.items.some((i) => i.dish_id === id)) {
+    if (!cart.restaurant_id || !cart.items.some((i) => i.dish_id === id)) {
       throw new AppError({ status: 404, code: 'ITEM_NOT_IN_CART', message: `Dish ${id} is not in your cart.` });
     }
     if (quantity === 0) {
       await this.store.removeCartItem(user.id, id);
       this.cartCustomizations.delete(this.custKey(user.id, id));
     } else {
-      await this.store.setCartItem(user.id, cart.restaurant_id!, id, quantity);
+      // Validate customizations before mutating the cart in DB.
+      let cleanCust: DishCustomization | undefined;
       if (customizations) {
         const channel = user.isScopedMcpToken ? 'MCP' : 'REST';
-        const cleanCust = sanitizeCustomization(customizations, user.allergens, (code, reason) => {
+        cleanCust = sanitizeCustomization(customizations, user.allergens, (code, reason) => {
           this.recordAuditEvent(user.id, {
             channel,
             action: 'update_cart_item',
@@ -1004,6 +1033,10 @@ export class CommerceService {
             reason,
           });
         });
+      }
+
+      await this.store.setCartItem(user.id, cart.restaurant_id, id, quantity);
+      if (cleanCust && Object.keys(cleanCust).length > 0) {
         const key = this.custKey(user.id, id);
         const merged: DishCustomization = {
           ...this.cartCustomizations.get(key),
@@ -1797,6 +1830,9 @@ export class CommerceService {
       });
     }
     const updated = await this.store.updateOrderStatus(id, user.id, 'CANCELLED', this.now());
+    if (!updated) {
+      throw new AppError({ status: 404, code: 'ORDER_NOT_FOUND', message: `Order ${id} not found.` });
+    }
     this.recordAuditEvent(user.id, {
       channel,
       action: 'cancel_order',
@@ -1805,7 +1841,7 @@ export class CommerceService {
       decision: 'PASS',
       reason: `Cancelled order ${id}.`,
     });
-    return this.presentOrder(updated!);
+    return this.presentOrder(updated);
   }
 
   async getPreferences(user: User) {

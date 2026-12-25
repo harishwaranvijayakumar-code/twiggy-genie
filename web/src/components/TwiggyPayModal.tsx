@@ -270,7 +270,8 @@ export function TwiggyPayModal({
   useEffect(() => {
     if (method !== 'upi' || upiMode !== 'id') return;
     const clean = upiId.trim();
-    if (!clean || !clean.includes('@') || clean.split('@')[1]?.length < 2) {
+    const atParts = clean.split('@');
+    if (!clean || atParts.length < 2 || atParts[1].length < 2) {
       setVpaState('idle');
       return;
     }
@@ -460,6 +461,7 @@ export function TwiggyPayModal({
           position: fixed;
           inset: 0;
           z-index: 9999;
+          box-sizing: border-box;
           background: rgba(14, 11, 9, 0.56);
           backdrop-filter: blur(8px);
           -webkit-backdrop-filter: blur(8px);
@@ -469,21 +471,30 @@ export function TwiggyPayModal({
           padding: 18px;
           animation: tgpFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
         }
+        .tgp-sheet,
+        .tgp-sheet *,
+        .tgp-sheet *::before,
+        .tgp-sheet *::after {
+          box-sizing: border-box;
+        }
         .tgp-sheet {
           width: 100%;
           max-width: 720px;
+          max-height: calc(100vh - 36px);
           background: var(--bg, #fcf0e8);
           color: var(--ink, #141210);
           border-radius: 18px;
           border: 1px solid color-mix(in srgb, var(--ink, #141210) 12%, transparent);
           box-shadow: 0 32px 90px rgba(0, 0, 0, 0.32), 0 2px 12px rgba(0, 0, 0, 0.08);
           display: grid;
-          grid-template-columns: 248px 1fr;
-          overflow: hidden;
+          grid-template-columns: 248px minmax(0, 1fr);
+          overflow-x: hidden;
+          overflow-y: auto;
           animation: tgpRise 260ms cubic-bezier(0.22, 1, 0.36, 1);
           font-family: inherit;
         }
         .tgp-summary {
+          min-width: 0;
           background: color-mix(in srgb, var(--ink, #141210) 3.8%, var(--bg, #fcf0e8));
           border-right: 1px solid color-mix(in srgb, var(--ink, #141210) 9%, transparent);
           padding: 26px 24px;
@@ -498,8 +509,10 @@ export function TwiggyPayModal({
           font-size: 0.88rem;
           font-weight: 700;
           letter-spacing: -0.01em;
+          min-width: 0;
         }
         .tgp-mark {
+          flex-shrink: 0;
           width: 24px;
           height: 24px;
           border-radius: 7px;
@@ -542,12 +555,19 @@ export function TwiggyPayModal({
           display: flex;
           justify-content: space-between;
           align-items: center;
-          gap: 8px;
+          gap: 10px;
+          min-width: 0;
         }
         .tgp-meta-key {
+          flex-shrink: 0;
           color: color-mix(in srgb, var(--ink, #141210) 54%, transparent);
         }
         .tgp-meta-val {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          text-align: right;
           font-family: var(--font-mono, ui-monospace, monospace);
           font-size: 0.75rem;
           font-variant-numeric: tabular-nums;
@@ -562,6 +582,8 @@ export function TwiggyPayModal({
           color: color-mix(in srgb, var(--ink, #141210) 48%, transparent);
         }
         .tgp-main {
+          min-width: 0;
+          width: 100%;
           padding: 22px 26px 26px;
           display: flex;
           flex-direction: column;
@@ -572,14 +594,21 @@ export function TwiggyPayModal({
           display: flex;
           align-items: center;
           justify-content: space-between;
+          gap: 12px;
           margin-bottom: 18px;
+          min-width: 0;
         }
         .tgp-main-title {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           font-size: 0.94rem;
           font-weight: 600;
           letter-spacing: -0.01em;
         }
         .tgp-close {
+          flex-shrink: 0;
           background: transparent;
           border: none;
           color: color-mix(in srgb, var(--ink, #141210) 55%, transparent);
@@ -598,16 +627,19 @@ export function TwiggyPayModal({
         .tgp-tabs {
           position: relative;
           display: grid;
-          grid-template-columns: repeat(4, 1fr);
+          grid-template-columns: repeat(4, minmax(0, 1fr));
           border-bottom: 1px solid color-mix(in srgb, var(--ink, #141210) 11%, transparent);
           margin-bottom: 20px;
+          min-width: 0;
         }
         .tgp-tab {
+          min-width: 0;
           background: none;
           border: none;
           padding: 10px 4px 11px;
           font-size: 0.84rem;
           font-weight: 500;
+          white-space: nowrap;
           color: color-mix(in srgb, var(--ink, #141210) 52%, transparent);
           cursor: pointer;
           transition: color 160ms ease;
@@ -627,12 +659,15 @@ export function TwiggyPayModal({
         }
         .tgp-panel {
           flex: 1;
+          min-width: 0;
+          width: 100%;
           animation: tgpSlide 200ms cubic-bezier(0.22, 1, 0.36, 1);
         }
         .tgp-label-row {
           display: flex;
           justify-content: space-between;
           align-items: center;
+          gap: 10px;
           margin-bottom: 8px;
           font-size: 0.78rem;
         }
@@ -651,23 +686,28 @@ export function TwiggyPayModal({
           text-underline-offset: 3px;
           cursor: pointer;
           opacity: 0.75;
+          white-space: nowrap;
         }
         .tgp-link:hover { opacity: 1; }
         .tgp-input-wrap {
           position: relative;
           display: flex;
           align-items: center;
+          width: 100%;
+          min-width: 0;
         }
         .tgp-input {
           width: 100%;
+          min-width: 0;
+          max-width: 100%;
           padding: 11px 12px;
+          margin: 0;
           border-radius: 9px;
           border: 1px solid color-mix(in srgb, var(--ink, #141210) 18%, transparent);
           background: color-mix(in srgb, var(--bg, #fcf0e8) 70%, transparent);
           color: var(--ink, #141210);
           font-size: 0.9rem;
           outline: none;
-          box-sizing: border-box;
           transition: border-color 140ms ease, box-shadow 140ms ease;
         }
         .tgp-input:focus {
@@ -708,6 +748,7 @@ export function TwiggyPayModal({
           align-items: center;
           gap: 18px;
           padding: 6px 0;
+          min-width: 0;
         }
         .tgp-qr-btn {
           position: relative;
@@ -736,6 +777,8 @@ export function TwiggyPayModal({
         .tgp-card-scene {
           perspective: 1000px;
           margin-bottom: 14px;
+          width: 100%;
+          min-width: 0;
         }
         .tgp-card-3d {
           position: relative;
@@ -763,7 +806,7 @@ export function TwiggyPayModal({
           display: flex;
           flex-direction: column;
           justify-content: space-between;
-          box-sizing: border-box;
+          min-width: 0;
         }
         .tgp-card-back {
           transform: rotateY(180deg);
@@ -790,9 +833,17 @@ export function TwiggyPayModal({
           font-weight: 700;
           letter-spacing: 0.12em;
         }
+        .tgp-card-meta-row {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) 82px 72px;
+          gap: 8px;
+          width: 100%;
+          min-width: 0;
+        }
         .tgp-balance-row {
           display: flex;
           justify-content: space-between;
+          gap: 10px;
           padding: 10px 0;
           font-size: 0.88rem;
           border-bottom: 1px solid color-mix(in srgb, var(--ink, #141210) 9%, transparent);
@@ -813,6 +864,7 @@ export function TwiggyPayModal({
         .tgp-cta {
           margin-top: 18px;
           width: 100%;
+          min-width: 0;
           padding: 13px 16px;
           border-radius: 10px;
           border: none;
@@ -840,12 +892,20 @@ export function TwiggyPayModal({
         }
         .tgp-otp-grid {
           display: grid;
-          grid-template-columns: repeat(6, 1fr);
+          grid-template-columns: repeat(6, minmax(0, 1fr));
           gap: 8px;
+          width: 100%;
+          min-width: 0;
           margin: 16px 0 12px;
         }
         .tgp-otp-cell {
+          width: 100%;
+          min-width: 0;
+          max-width: 100%;
           height: 48px;
+          padding: 0;
+          margin: 0;
+          line-height: 1;
           border-radius: 9px;
           border: 1px solid color-mix(in srgb, var(--ink, #141210) 20%, transparent);
           background: transparent;
@@ -860,6 +920,26 @@ export function TwiggyPayModal({
         .tgp-otp-cell:focus {
           border-color: var(--ink, #141210);
           box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink, #141210) 9%, transparent);
+        }
+        .tgp-copy-btn {
+          background: none;
+          border: none;
+          padding: 0;
+          color: inherit;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          min-width: 0;
+          max-width: 100%;
+          font-family: var(--font-mono, ui-monospace, monospace);
+          font-size: 0.75rem;
+        }
+        .tgp-copy-text {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .tgp-check-svg {
           width: 52px;
@@ -910,9 +990,10 @@ export function TwiggyPayModal({
         @media (max-width: 680px) {
           .tgp-backdrop { align-items: flex-end; padding: 0; }
           .tgp-sheet {
-            grid-template-columns: 1fr;
+            grid-template-columns: minmax(0, 1fr);
             border-radius: 20px 20px 0 0;
             max-width: 100%;
+            max-height: 92vh;
           }
           .tgp-summary {
             border-right: none;
@@ -925,6 +1006,8 @@ export function TwiggyPayModal({
           .tgp-hero-num { font-size: 1.55rem; margin-top: 2px; }
           .tgp-meta-list, .tgp-trust { display: none; }
           .tgp-main { padding: 18px 20px 26px; min-height: 360px; }
+          .tgp-otp-grid { gap: 6px; }
+          .tgp-otp-cell { height: 44px; font-size: 1.15rem; }
         }
         @media (prefers-reduced-motion: reduce) {
           .tgp-backdrop, .tgp-sheet, .tgp-panel, .tgp-card-3d, .tgp-tab-line, .tgp-autobar-fill {
@@ -944,10 +1027,10 @@ export function TwiggyPayModal({
       >
         {/* Left Pane: Editorial Summary Ledger */}
         <aside className="tgp-summary">
-          <div>
+          <div style={{ width: '100%', minWidth: 0 }}>
             <div className="tgp-brand">
               <span className="tgp-mark">TG</span>
-              <span>{merchantName}</span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{merchantName}</span>
             </div>
 
             <div className="tgp-hero-amt">
@@ -974,7 +1057,7 @@ export function TwiggyPayModal({
           </div>
 
           <div className="tgp-trust">
-            <Lock size={12} />
+            <Lock size={12} style={{ flexShrink: 0 }} />
             <span>No real money is charged</span>
           </div>
         </aside>
@@ -1130,7 +1213,7 @@ export function TwiggyPayModal({
                             </span>
                           )}
                         </button>
-                        <div style={{ fontSize: '0.82rem', lineHeight: 1.5 }}>
+                        <div style={{ fontSize: '0.82rem', lineHeight: 1.5, minWidth: 0, overflowWrap: 'break-word' }}>
                           <div style={{ fontWeight: 600 }}>{formattedAmount}</div>
                           <div style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '0.73rem', opacity: 0.62, marginTop: 2 }}>
                             twiggy.demo@okaxis
@@ -1161,16 +1244,22 @@ export function TwiggyPayModal({
                           <div
                             style={{
                               fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-                              fontSize: '0.98rem',
+                              fontSize: 'clamp(0.82rem, 3.6vw, 0.98rem)',
                               letterSpacing: '0.13em',
                               fontVariantNumeric: 'tabular-nums',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
                             }}
                           >
                             {cardNumber || '•••• •••• •••• ••••'}
                           </div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.69rem', letterSpacing: '0.07em', opacity: 0.78 }}>
-                            <span>{cardName || 'CARDHOLDER'}</span>
-                            <span style={{ fontVariantNumeric: 'tabular-nums' }}>{cardExpiry || 'MM/YY'}</span>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: '0.69rem', letterSpacing: '0.07em', opacity: 0.78, minWidth: 0 }}>
+                            <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {cardName || 'CARDHOLDER'}
+                            </span>
+                            <span style={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                              {cardExpiry || 'MM/YY'}
+                            </span>
                           </div>
                         </div>
 
@@ -1187,7 +1276,7 @@ export function TwiggyPayModal({
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                       <input
                         className="tgp-input"
                         style={{ fontFamily: 'var(--font-mono, ui-monospace, monospace)', letterSpacing: '0.05em' }}
@@ -1198,7 +1287,7 @@ export function TwiggyPayModal({
                         inputMode="numeric"
                         aria-label="Card number"
                       />
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 82px 72px', gap: 8 }}>
+                      <div className="tgp-card-meta-row">
                         <input
                           className="tgp-input"
                           value={cardName}
@@ -1302,7 +1391,7 @@ export function TwiggyPayModal({
           {/* ---------- CARD 3DS OTP ---------- */}
           {stage === 'otp' && (
             <div className="tgp-panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <button
                   type="button"
                   onClick={() => setStage('select')}
@@ -1339,6 +1428,7 @@ export function TwiggyPayModal({
                       maxLength={6}
                       inputMode="numeric"
                       aria-label={`OTP digit ${idx + 1}`}
+                      onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) => handleOtpChange(idx, e.target.value)}
                       onKeyDown={(e) => handleOtpKeyDown(idx, e)}
                     />
@@ -1363,7 +1453,7 @@ export function TwiggyPayModal({
                 </div>
               </div>
 
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <button
                   type="button"
                   className="tgp-cta"
@@ -1407,7 +1497,7 @@ export function TwiggyPayModal({
                       transition: 'opacity 220ms ease',
                     }}
                   >
-                    <span style={{ width: 18, height: 18, display: 'grid', placeItems: 'center' }}>
+                    <span style={{ width: 18, height: 18, display: 'grid', placeItems: 'center', flexShrink: 0 }}>
                       {done ? (
                         <Check size={15} strokeWidth={2.5} color="#15803d" />
                       ) : active ? (
@@ -1433,7 +1523,7 @@ export function TwiggyPayModal({
           {/* ---------- SUCCESS RECEIPT ---------- */}
           {stage === 'success' && paidIntent && (
             <div className="tgp-panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <svg className="tgp-check-svg" viewBox="0 0 52 52" aria-hidden="true">
                   <circle className="tgp-check-ring" cx="26" cy="26" r="24" />
                   <path className="tgp-check-path" d="M16 26.5l6.8 6.8L36.5 19" />
@@ -1451,23 +1541,12 @@ export function TwiggyPayModal({
                     <span className="tgp-meta-key">Reference</span>
                     <button
                       type="button"
+                      className="tgp-copy-btn"
                       onClick={handleCopyRef}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        padding: 0,
-                        color: 'inherit',
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        fontFamily: 'var(--font-mono, monospace)',
-                        fontSize: '0.75rem',
-                      }}
                     >
-                      {paidIntent.reference ?? paidIntent.id}
-                      <Copy size={12} />
-                      {copied && <span style={{ color: '#15803d' }}>Copied</span>}
+                      <span className="tgp-copy-text">{paidIntent.reference ?? paidIntent.id}</span>
+                      <Copy size={12} style={{ flexShrink: 0 }} />
+                      {copied && <span style={{ color: '#15803d', flexShrink: 0 }}>Copied</span>}
                     </button>
                   </div>
                   {sig && (
@@ -1479,7 +1558,7 @@ export function TwiggyPayModal({
                 </div>
               </div>
 
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <button
                   type="button"
                   className="tgp-cta"
@@ -1498,7 +1577,7 @@ export function TwiggyPayModal({
           {stage === 'error' && (
             <div className="tgp-panel" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
               <div style={{ fontSize: '1.02rem', fontWeight: 600 }}>Payment declined</div>
-              <div style={{ fontSize: '0.86rem', opacity: 0.68, marginTop: 6, lineHeight: 1.5 }}>
+              <div style={{ fontSize: '0.86rem', opacity: 0.68, marginTop: 6, lineHeight: 1.5, overflowWrap: 'break-word' }}>
                 {errorMsg || 'The issuer declined this transaction.'}
               </div>
               <div style={{ display: 'flex', gap: 10, marginTop: 22 }}>

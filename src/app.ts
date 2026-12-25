@@ -101,6 +101,16 @@ const ReorderSchema = z.object({
   skip_unavailable: z.boolean().default(true),
 });
 
+const CreateScheduleSchema = z.object({
+  label: z.string().trim().min(2).max(80),
+  day_of_week: z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN', 'DAILY']).default('FRI'),
+  time_ist: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use 24h HH:MM format (e.g. 13:00)'),
+  cuisine: z.string().trim().max(40).optional(),
+  max_total: z.number().int().min(50).max(5000).default(400),
+  min_rating: z.number().min(0).max(5).optional(),
+  max_eta: z.number().int().min(10).max(120).optional(),
+});
+
 const PreviewSchema = z.object({
   confirm_high_value: z.boolean().optional(),
   previous_confirmation_id: z.string().optional(),
@@ -469,6 +479,28 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
       skipped,
       cart: await service.viewCart(req.user!),
     });
+  });
+
+  // --- Standing Orders / Zero-Click Meal Scheduler (Dry-Run Only) ---
+  app.get('/api/schedules', requireAuth, async (req, res) => {
+    res.json({ schedules: await service.listStandingOrders(req.user!) });
+  });
+
+  app.post('/api/schedules', requireAuth, async (req, res) => {
+    const body = CreateScheduleSchema.parse(req.body);
+    res.status(201).json(await service.createStandingOrder(req.user!, body));
+  });
+
+  app.delete('/api/schedules/:id', requireAuth, async (req, res) => {
+    res.json(await service.deleteStandingOrder(req.user!, String(req.params.id)));
+  });
+
+  app.post('/api/schedules/:id/dry-run', requireAuth, async (req, res) => {
+    res.json(await service.dryRunStandingOrder(req.user!, String(req.params.id)));
+  });
+
+  app.post('/api/schedules/:id/approve', requireAuth, async (req, res) => {
+    res.json(await service.approveStandingOrder(req.user!, String(req.params.id)));
   });
 
   // --- M3A: SSE Live Order Tracking (Bearer header auth via fetch streaming) ---

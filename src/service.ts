@@ -57,6 +57,21 @@ export interface PlaceOrderPaymentMeta {
   paymentReference?: string | null;
 }
 
+export type StandingOrder = {
+  id: string;
+  user_id: string;
+  label: string;
+  day_of_week: 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' | 'SUN' | 'DAILY';
+  time_ist: string; // 24h HH:MM format, e.g. "13:00"
+  cuisine?: string;
+  max_total: number;
+  min_rating?: number;
+  max_eta?: number;
+  active: boolean;
+  last_dry_run_at: string | null;
+  created_at: string;
+};
+
 export interface ServiceOptions {
   tokenTtlHours: number;
   confirmationTtlSeconds: number;
@@ -144,6 +159,7 @@ export class CommerceService {
   private readonly now: () => Date;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
   private readonly cartCustomizations = new Map<string, DishCustomization>();
+  private readonly standingOrders = new Map<string, StandingOrder[]>();
 
   constructor(
     readonly store: CommerceStore,
@@ -713,6 +729,174 @@ export class CommerceService {
       added,
       skipped,
       cart: await this.viewCart(user),
+    };
+  }
+
+  // --- Standing Orders / Zero-Click Meal Scheduler (Dry-Run Only) ---
+  async listStandingOrders(user: User): Promise<StandingOrder[]> {
+    return this.standingOrders.get(user.id) ?? [];
+  }
+
+  async createStandingOrder(
+    user: User,
+    input: {
+      label: string;
+      day_of_week: StandingOrder['day_of_week'];
+      time_ist: string;
+      cuisine?: string;
+      max_total: number;
+      min_rating?: number;
+      max_eta?: number;
+    },
+  ): Promise<StandingOrder> {
+    if (detectInjectionInText(input.label)) {
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_SCHEDULE_LABEL',
+        message: 'Standing order label rejected by safety filter.',
+      });
+    }
+    const cleanLabel = sanitizeUntrustedText(input.label).trim().slice(0, 80);
+    if (!cleanLabel) {
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_SCHEDULE_LABEL',
+        message: 'Standing order label rejected by safety filter.',
+      });
+    }
+    if (input.cuisine && detectInjectionInText(input.cuisine)) {
+      throw new AppError({
+        status: 400,
+        code: 'UNSAFE_SCHEDULE_CUISINE',
+        message: 'Standing order cuisine rejected by safety filter.',
+      });
+    }
+    const cleanCuisine = input.cuisine ? sanitizeUntrustedText(input.cuisine).trim().slice(0, 40) : undefined;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time_ist)) {
+      throw new AppError({
+        status: 400,
+        code: 'INVALID_TIME_IST',
+        message: 'time_ist must use 24h HH:MM format (e.g. 13:00).',
+      });
+    }
+    const order: StandingOrder = {
+      id: `SCH-${randomBytes(4).toString('hex').toUpperCase()}`,
+      user_id: user.id,
+      label: cleanLabel,
+      day_of_week: input.day_of_week,
+      time_ist: input.time_ist,
+      cuisine: cleanCuisine || undefined,
+      max_total: input.max_total,
+      min_rating: input.min_rating,
+      max_eta: input.max_eta,
+      active: true,
+      last_dry_run_at: null,
+      created_at: this.now().toISOString(),
+    };
+    const existing = this.standingOrders.get(user.id) ?? [];
+    this.standingOrders.set(user.id, [order, ...existing]);
+    return order;
+  }
+
+  async deleteStandingOrder(user: User, scheduleId: string) {
+    const existing = this.standingOrders.get(user.id) ?? [];
+    const next = existing.filter((s) => s.id !== scheduleId.trim());
+    if (next.length === existing.length) {
+      throw new AppError({
+        status: 404,
+        code: 'SCHEDULE_NOT_FOUND',
+        message: `Standing order ${scheduleId} not found.`,
+      });
+    }
+    this.standingOrders.set(user.id, next);
+    return { ok: true, deleted_id: scheduleId.trim() };
+  }
+
+  async dryRunStandingOrder(user: User, scheduleId: string) {
+    const list = this.standingOrders.get(user.id) ?? [];
+    const sched = list.find((s) => s.id === scheduleId.trim());
+    if (!sched) {
+      throw new AppError({
+        status: 404,
+        code: 'SCHEDULE_NOT_FOUND',
+        message: `Standing order ${scheduleId} not found.`,
+      });
+    }
+
+    const search = await this.searchRestaurants(user, {
+      cuisine: sched.cuisine,
+      max_total: sched.max_total,
+      min_rating: sched.min_rating ?? 4.0,
+      max_eta: sched.max_eta,
+      only_open: true,
+      sort: 'rating',
+      limit: 3,
+    });
+
+    if (search.restaurants.length === 0) {
+      return {
+        schedule: sched,
+        status: 'NO_MATCH' as const,
+        message: `No open restaurant currently matches "${sched.label}" within ₹${sched.max_total} and your diet/allergen profile.`,
+        auto_placed: false,
+        requires_human_approval: false,
+        proposed: null,
+      };
+    }
+
+    for (const candidate of search.restaurants) {
+      const menu = await this.getMenu(user, candidate.id, {
+        safe_only: true,
+        max_total: sched.max_total,
+        max_eta: sched.max_eta,
+      });
+
+      const bestDish = [...menu.dishes].sort((a, b) => b.rating - a.rating)[0];
+      if (!bestDish) continue;
+
+      sched.last_dry_run_at = this.now().toISOString();
+      const totals = computeTotals(bestDish.price);
+
+      return {
+        schedule: sched,
+        status: 'AWAITING_APPROVAL' as const,
+        auto_placed: false,
+        requires_human_approval: true,
+        proposed: {
+          restaurant: candidate,
+          dish: bestDish,
+          ...totals,
+          eta_minutes: bestDish.eta_minutes,
+        },
+        next_step: `Call POST /api/schedules/${sched.id}/approve (or add_to_cart for ${bestDish.id}) to load this into your cart and confirm.`,
+      };
+    }
+
+    return {
+      schedule: sched,
+      status: 'NO_SAFE_DISH' as const,
+      message: `Matching restaurants have no eligible safe dish under ₹${sched.max_total} right now.`,
+      auto_placed: false,
+      requires_human_approval: false,
+      proposed: null,
+    };
+  }
+
+  async approveStandingOrder(user: User, scheduleId: string) {
+    const dryRun = await this.dryRunStandingOrder(user, scheduleId);
+    if (dryRun.status !== 'AWAITING_APPROVAL' || !dryRun.proposed) {
+      throw new AppError({
+        status: 409,
+        code: 'SCHEDULE_NO_MATCH',
+        message: dryRun.message ?? 'No safe dish available to approve right now.',
+      });
+    }
+    await this.clearCart(user);
+    const cart = await this.addToCart(user, dryRun.proposed.dish.id, 1);
+    return {
+      approved_schedule_id: scheduleId.trim(),
+      loaded_dish: dryRun.proposed.dish,
+      cart,
     };
   }
 

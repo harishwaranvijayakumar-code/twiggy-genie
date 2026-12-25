@@ -493,6 +493,62 @@ export function createTwiggyMcpServer(
     async () => runScopedTool(tokenScopes, 'cart:write', () => service.clearCart(user)),
   );
 
+  // 14. create_standing_order (cart:write)
+  server.registerTool(
+    'create_standing_order',
+    {
+      title: 'Create Standing Order',
+      description:
+        'Save a recurring meal intent (e.g., every Friday at 13:00 under ₹400). Never auto-places orders—runs dry-run previews for human approval.',
+      inputSchema: {
+        label: z.string().trim().min(2).max(80),
+        day_of_week: z.enum(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN', 'DAILY']).default('FRI'),
+        time_ist: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use 24h HH:MM format (e.g. 13:00)'),
+        cuisine: z.string().trim().max(40).optional(),
+        max_total: z.number().int().min(50).max(5000).default(400),
+        min_rating: z.number().min(0).max(5).optional(),
+        max_eta: z.number().int().min(10).max(120).optional(),
+      },
+    },
+    async (args) =>
+      runScopedTool(tokenScopes, 'cart:write', async () => {
+        const schedule = await service.createStandingOrder(user, args);
+        return { ...schedule };
+      }),
+  );
+
+  // 15. list_standing_orders (catalog:read)
+  server.registerTool(
+    'list_standing_orders',
+    {
+      title: 'List Standing Orders',
+      description: 'List all saved recurring meal schedules for the authenticated user.',
+      inputSchema: {},
+    },
+    async () =>
+      runScopedTool(tokenScopes, 'catalog:read', async () => ({
+        schedules: await service.listStandingOrders(user),
+      })),
+  );
+
+  // 16. run_standing_order_dry_run (catalog:read)
+  server.registerTool(
+    'run_standing_order_dry_run',
+    {
+      title: 'Dry-Run Standing Order',
+      description:
+        'Evaluate a saved standing order against live menus and diet/allergen guardrails without placing an order. Returns AWAITING_APPROVAL proposal.',
+      inputSchema: {
+        schedule_id: z.string().min(1),
+      },
+    },
+    async ({ schedule_id }) =>
+      runScopedTool(tokenScopes, 'catalog:read', async () => {
+        const result = await service.dryRunStandingOrder(user, schedule_id);
+        return { ...result };
+      }),
+  );
+
   return server;
 }
 

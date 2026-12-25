@@ -49,6 +49,14 @@ export const MCP_TOOL_MANIFEST: ReadonlyArray<McpToolManifestEntry> = [
   { name: 'submit_order_review', required_scope: 'cart:write', description: 'Submit a 1–5 star rating and optional text review for an order with deterministic sentiment analysis.' },
   { name: 'list_reviews', required_scope: 'catalog:read', description: 'List submitted order reviews and average rating/sentiment, optionally filtered by restaurant_id.' },
   { name: 'get_order_analytics', required_scope: 'catalog:read', description: 'Return personal order and spend analytics (monthly spend, top cuisines/restaurants/dishes, peak IST window, cancellation rate).' },
+  // Batch 4 tools
+  { name: 'create_group_room', required_scope: 'cart:write', description: 'Create a shareable group order room (GRP-XXXX).' },
+  { name: 'list_group_rooms', required_scope: 'catalog:read', description: 'List all group order rooms hosted by the authenticated user.' },
+  { name: 'join_group_room', required_scope: 'cart:write', description: 'Add a participant display name to an open group order room.' },
+  { name: 'add_group_room_item', required_scope: 'cart:write', description: 'Add a dish to an open group order room on behalf of a participant.' },
+  { name: 'split_group_bill', required_scope: 'catalog:read', description: 'Split a group room bill evenly, itemized, or by custom percentages.' },
+  { name: 'list_coupons', required_scope: 'catalog:read', description: 'List available promo codes in the coupon catalog.' },
+  { name: 'preview_coupon', required_scope: 'catalog:read', description: 'Validate and simulate a promo code discount against the active cart or explicit subtotal.' },
 ];
 
 export const MCP_MANIFEST_SHA256 = createHash('sha256')
@@ -80,6 +88,7 @@ const TipConfigSchema = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('flat'), amount: z.number().int().min(1).max(500) }),
   z.object({ mode: z.literal('percent'), percent: z.number().int().min(1).max(25) }),
 ]);
+const SplitModeEnum = z.enum(['EVEN', 'ITEMIZED', 'CUSTOM_PERCENT']);
 
 function okResult(payload: Record<string, unknown>) {
   return {
@@ -171,7 +180,7 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
 
   const server = new McpServer({
     name: 'twiggy-genie',
-    version: '1.3.0',
+    version: '1.4.0',
   });
 
   server.tool(
@@ -672,6 +681,95 @@ function buildMcpServer(service: CommerceService, user: AuthenticatedUser): McpS
     async () =>
       runWithScope('get_order_analytics', 'catalog:read', async () =>
         service.batch3.getOrderAnalytics(user),
+      ),
+  );
+
+  // --- Batch 4 Tools ---
+  server.tool(
+    'create_group_room',
+    'Create a shareable group order room (GRP-XXXX).',
+    {
+      title: z.string().trim().min(1).max(60).optional(),
+      host_name: z.string().trim().min(1).max(40).optional(),
+    },
+    async (args) =>
+      runWithScope('create_group_room', 'cart:write', async () =>
+        service.batch4.createGroupRoom(user, args),
+      ),
+  );
+
+  server.tool(
+    'list_group_rooms',
+    'List all group order rooms hosted by the authenticated user.',
+    {},
+    async () =>
+      runWithScope('list_group_rooms', 'catalog:read', async () =>
+        service.batch4.listGroupRooms(user),
+      ),
+  );
+
+  server.tool(
+    'join_group_room',
+    'Add a participant display name to an open group order room.',
+    {
+      code: z.string().trim().min(1).max(20),
+      participant_name: z.string().trim().min(1).max(40),
+    },
+    async ({ code, participant_name }) =>
+      runWithScope('join_group_room', 'cart:write', async () =>
+        service.batch4.joinGroupRoom(user, code, participant_name),
+      ),
+  );
+
+  server.tool(
+    'add_group_room_item',
+    'Add a dish to an open group order room on behalf of a participant.',
+    {
+      code: z.string().trim().min(1).max(20),
+      participant_name: z.string().trim().min(1).max(40),
+      dish_id: z.string().regex(/^D\d{4}$/),
+      quantity: z.number().int().min(1).max(20).optional(),
+    },
+    async ({ code, participant_name, dish_id, quantity }) =>
+      runWithScope('add_group_room_item', 'cart:write', async () =>
+        service.batch4.addItemToGroupRoom(user, code, { participant_name, dish_id, quantity }),
+      ),
+  );
+
+  server.tool(
+    'split_group_bill',
+    'Split a group room bill evenly, itemized, or by custom percentages.',
+    {
+      code: z.string().trim().min(1).max(20),
+      mode: SplitModeEnum,
+      custom_percents: z.record(z.string(), z.number().finite().min(0).max(100)).optional(),
+    },
+    async ({ code, mode, custom_percents }) =>
+      runWithScope('split_group_bill', 'catalog:read', async () =>
+        service.batch4.splitGroupBill(user, code, { mode, custom_percents }),
+      ),
+  );
+
+  server.tool(
+    'list_coupons',
+    'List all available promo codes in the coupon catalog.',
+    {},
+    async () =>
+      runWithScope('list_coupons', 'catalog:read', async () =>
+        service.batch4.listCoupons(),
+      ),
+  );
+
+  server.tool(
+    'preview_coupon',
+    'Validate and simulate a promo code discount against the active cart or explicit subtotal.',
+    {
+      code: z.string().trim().min(1).max(30),
+      subtotal: z.number().finite().min(0).max(100_000).optional(),
+    },
+    async ({ code, subtotal }) =>
+      runWithScope('preview_coupon', 'catalog:read', async () =>
+        service.batch4.applyCouponPreview(user, code, subtotal),
       ),
   );
 

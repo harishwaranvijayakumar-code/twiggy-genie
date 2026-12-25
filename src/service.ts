@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { Batch1Features } from './batch1.js';
 import { Batch2Features } from './batch2.js';
 import { Batch3Features } from './batch3.js';
+import { Batch4Features } from './batch4.js';
 import {
   CITY_CENTROIDS,
   HIGH_VALUE_THRESHOLD,
@@ -256,6 +257,7 @@ export class CommerceService {
   readonly batch1: Batch1Features;
   readonly batch2: Batch2Features;
   readonly batch3: Batch3Features;
+  readonly batch4: Batch4Features;
   private readonly now: () => Date;
   private weatherEnabled: boolean;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
@@ -273,6 +275,7 @@ export class CommerceService {
     this.batch1 = new Batch1Features(this, () => this.now());
     this.batch2 = new Batch2Features(this, () => this.now(), () => this.weatherEnabled);
     this.batch3 = new Batch3Features(this, () => this.now());
+    this.batch4 = new Batch4Features(this, () => this.now());
   }
 
   setWeatherEnabled(enabled: boolean): void {

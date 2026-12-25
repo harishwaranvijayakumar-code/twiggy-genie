@@ -98,6 +98,31 @@ const SubmitReviewSchema = z.object({
   text: z.string().trim().max(400).optional(),
 });
 
+const CreateGroupRoomSchema = z.object({
+  title: z.string().trim().min(1).max(60).optional(),
+  host_name: z.string().trim().min(1).max(40).optional(),
+});
+
+const JoinGroupRoomSchema = z.object({
+  participant_name: z.string().trim().min(1).max(40),
+});
+
+const AddGroupRoomItemSchema = z.object({
+  participant_name: z.string().trim().min(1).max(40),
+  dish_id: z.string().regex(/^D\d{4}$/),
+  quantity: z.number().int().min(1).max(20).optional(),
+});
+
+const SplitGroupBillSchema = z.object({
+  mode: z.enum(['EVEN', 'ITEMIZED', 'CUSTOM_PERCENT']),
+  custom_percents: z.record(z.string(), z.number().finite().min(0).max(100)).optional(),
+});
+
+const PreviewCouponSchema = z.object({
+  code: z.string().trim().min(1).max(30),
+  subtotal: z.number().finite().min(0).max(100_000).optional(),
+});
+
 const BLOCKED_PAYMENT_STATUSES = new Set([
   'FAILED',
   'PENDING',
@@ -738,6 +763,51 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   // --- Batch 3: Personal Order & Spend Analytics ---
   app.get('/api/analytics/orders', requireAuth, requireScope('catalog:read'), async (req, res) => {
     res.json(await service.batch3.getOrderAnalytics(req.user!));
+  });
+
+  // --- Batch 4: Group Order Carts & Bill Splitter ---
+  app.get('/api/group-orders', requireAuth, requireScope('catalog:read'), (req, res) => {
+    res.json(service.batch4.listGroupRooms(req.user!));
+  });
+
+  app.post('/api/group-orders', orderLimit, requireAuth, requireScope('cart:write'), (req, res) => {
+    const body = CreateGroupRoomSchema.parse(req.body ?? {});
+    res.status(201).json(service.batch4.createGroupRoom(req.user!, body));
+  });
+
+  app.get('/api/group-orders/:code', requireAuth, requireScope('catalog:read'), (req, res) => {
+    res.json(service.batch4.getGroupRoom(req.user!, String(req.params.code)));
+  });
+
+  app.post('/api/group-orders/:code/join', orderLimit, requireAuth, requireScope('cart:write'), (req, res) => {
+    const body = JoinGroupRoomSchema.parse(req.body ?? {});
+    res.json(service.batch4.joinGroupRoom(req.user!, String(req.params.code), body.participant_name));
+  });
+
+  app.post('/api/group-orders/:code/items', orderLimit, requireAuth, requireScope('cart:write'), async (req, res) => {
+    const body = AddGroupRoomItemSchema.parse(req.body ?? {});
+    res.status(201).json(
+      await service.batch4.addItemToGroupRoom(req.user!, String(req.params.code), body),
+    );
+  });
+
+  app.post('/api/group-orders/:code/lock', orderLimit, requireAuth, requireScope('cart:write'), (req, res) => {
+    res.json(service.batch4.lockGroupRoom(req.user!, String(req.params.code)));
+  });
+
+  app.post('/api/group-orders/:code/split', requireAuth, requireScope('catalog:read'), (req, res) => {
+    const body = SplitGroupBillSchema.parse(req.body ?? {});
+    res.json(service.batch4.splitGroupBill(req.user!, String(req.params.code), body));
+  });
+
+  // --- Batch 4: Coupons & Promo Code Simulator ---
+  app.get('/api/coupons', requireAuth, requireScope('catalog:read'), (_req, res) => {
+    res.json(service.batch4.listCoupons());
+  });
+
+  app.post('/api/coupons/preview', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const body = PreviewCouponSchema.parse(req.body ?? {});
+    res.json(await service.batch4.applyCouponPreview(req.user!, body.code, body.subtotal));
   });
 
   app.get('/api/restaurants', requireAuth, requireScope('catalog:read'), async (req, res) => {

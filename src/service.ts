@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Batch1Features } from './batch1.js';
+import { Batch2Features } from './batch2.js';
 import {
   CITY_CENTROIDS,
   HIGH_VALUE_THRESHOLD,
@@ -99,6 +100,7 @@ export interface ServiceOptions {
   tokenTtlHours: number;
   confirmationTtlSeconds: number;
   orderStepSeconds: number;
+  weatherEnabled?: boolean;
   now?: () => Date;
 }
 
@@ -250,7 +252,9 @@ function sanitizeCustomization(
 
 export class CommerceService {
   readonly batch1: Batch1Features;
+  readonly batch2: Batch2Features;
   private readonly now: () => Date;
+  private weatherEnabled: boolean;
   private readonly scopedTokens = new Map<string, ScopedTokenMeta>();
   private readonly cartCustomizations = new Map<string, DishCustomization>();
   private readonly orderCustomizations = new Map<string, Record<string, DishCustomization>>();
@@ -262,7 +266,13 @@ export class CommerceService {
     private readonly opts: ServiceOptions,
   ) {
     this.now = opts.now ?? (() => new Date());
+    this.weatherEnabled = opts.weatherEnabled ?? true;
     this.batch1 = new Batch1Features(this, () => this.now());
+    this.batch2 = new Batch2Features(this, () => this.now(), () => this.weatherEnabled);
+  }
+
+  setWeatherEnabled(enabled: boolean): void {
+    this.weatherEnabled = enabled;
   }
 
   private custKey(userId: string, dishId: string) {

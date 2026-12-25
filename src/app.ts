@@ -60,6 +60,28 @@ const MembershipPlanEnum = z.enum(['FREE', 'ONE_LITE', 'ONE', 'ONE_BLCK']);
 const RestaurantIdSchema = z.string().regex(/^R\d{3}$/, 'Expected restaurant ID format like R001');
 const MonthKeySchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use YYYY-MM format (e.g. 2026-12)');
 
+const NutritionTagEnum = z.enum([
+  'high_protein',
+  'low_cal',
+  'low_carb',
+  'high_fiber',
+  'light_meal',
+  'balanced',
+  'comfort_food',
+  'beverage_or_sweet',
+]);
+const WeatherBucketEnum = z.enum(['RAINY', 'HOT', 'CHILLY', 'HUMID', 'PLEASANT', 'CLEAR']);
+const MealWindowEnum = z.enum(['BREAKFAST', 'LUNCH', 'EVENING_SNACK', 'DINNER', 'LATE_NIGHT']);
+const MoodEnum = z.enum(['comfort', 'light', 'high_protein', 'spicy', 'quick']);
+const NutritionSortEnum = z.enum([
+  'protein_desc',
+  'calories_asc',
+  'protein_value_desc',
+  'eta_asc',
+  'price_asc',
+  'rating_desc',
+]);
+
 const BLOCKED_PAYMENT_STATUSES = new Set([
   'FAILED',
   'PENDING',
@@ -161,6 +183,11 @@ const CheckoutQuoteSchema = z.object({
   address_id: z.string().trim().min(1).max(40).optional(),
 });
 
+const CompareOptionsSchema = z.object({
+  dish_ids: z.array(z.string().regex(/^D\d{4}$/)).min(2).max(5).optional(),
+  restaurant_ids: z.array(z.string().regex(/^R\d{3}$/)).min(2).max(5).optional(),
+});
+
 const AddCartSchema = z.object({
   dish_id: z.string().regex(/^D\d{4}$/),
   quantity: z.number().int().min(1).max(MAX_QTY_PER_ITEM).default(1),
@@ -241,11 +268,21 @@ const toOptionalNum = (v: unknown) => {
   return Number.isFinite(n) ? n : undefined;
 };
 
+const toOptionalStr = (v: unknown) => {
+  if (typeof v !== 'string') return undefined;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
 function writeSse(res: Response, event: string, data: unknown) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 export function createApp(service: CommerceService, allowedOrigins: string[], opts: CreateAppOptions = {}) {
+  if (opts.weatherEnabled !== undefined) {
+    service.setWeatherEnabled(opts.weatherEnabled);
+  }
+
   const app = express();
   app.disable('x-powered-by');
 
@@ -476,7 +513,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
 
   // --- Batch 1: Saved Multi-Address Book ---
   app.get('/api/addresses', requireAuth, requireScope('catalog:read'), async (req, res) => {
-    const rawRestId = typeof req.query.restaurant_id === 'string' ? req.query.restaurant_id.trim() : '';
+    const rawRestId = toOptionalStr(req.query.restaurant_id);
     const restaurantId = rawRestId ? RestaurantIdSchema.parse(rawRestId) : undefined;
     res.json(await service.batch1.listAddresses(req.user!, restaurantId));
   });
@@ -519,7 +556,7 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
   });
 
   app.get('/api/membership/savings', requireAuth, requireScope('catalog:read'), (req, res) => {
-    const rawMonth = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const rawMonth = toOptionalStr(req.query.month);
     const month = rawMonth ? MonthKeySchema.parse(rawMonth) : undefined;
     res.json(service.batch1.getMonthlySavings(req.user!, month));
   });
@@ -541,12 +578,125 @@ export function createApp(service: CommerceService, allowedOrigins: string[], op
     });
   });
 
+  // --- Batch 2: Nutrition / Macro Filters & Summaries ---
+  app.get('/api/nutrition/search', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const q = req.query;
+    const rawTags = toOptionalStr(q.tags);
+    const tags = rawTags
+      ? rawTags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .map((t) => NutritionTagEnum.parse(t))
+      : undefined;
+    const rawDiet = toOptionalStr(q.diet);
+    const rawSort = toOptionalStr(q.sort);
+
+    const data = await service.batch2.searchByNutrition(req.user!, {
+      city: toOptionalStr(q.city),
+      cuisine: toOptionalStr(q.cuisine),
+      query: toOptionalStr(q.query),
+      diet: rawDiet ? DietEnum.parse(rawDiet) : undefined,
+      jain_only: q.jain_only === 'true',
+      min_protein_g: toOptionalNum(q.min_protein_g),
+      max_calories: toOptionalNum(q.max_calories),
+      max_carbs_g: toOptionalNum(q.max_carbs_g),
+      max_fat_g: toOptionalNum(q.max_fat_g),
+      min_fiber_g: toOptionalNum(q.min_fiber_g),
+      max_sodium_mg: toOptionalNum(q.max_sodium_mg),
+      max_sugar_g: toOptionalNum(q.max_sugar_g),
+      tags,
+      max_price: toOptionalNum(q.max_price),
+      max_total: toOptionalNum(q.max_total),
+      max_eta: toOptionalNum(q.max_eta),
+      min_rating: toOptionalNum(q.min_rating),
+      only_open: q.only_open === undefined ? true : q.only_open !== 'false',
+      sort: rawSort ? NutritionSortEnum.parse(rawSort) : undefined,
+      limit: toOptionalNum(q.limit),
+    });
+    res.json(data);
+  });
+
+  app.get('/api/dishes/:id/nutrition', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    res.json(await service.batch2.getDishNutrition(req.user!, String(req.params.id)));
+  });
+
+  app.get('/api/cart/nutrition', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    res.json(await service.batch2.getCartNutritionSummary(req.user!));
+  });
+
+  // --- Batch 2: Weather- & Context-Aware Ranking ---
+  app.get('/api/recommendations/context', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const q = req.query;
+    const rawDiet = toOptionalStr(q.diet);
+    const rawWeather = toOptionalStr(q.weather_override);
+    const rawWindow = toOptionalStr(q.meal_window_override);
+    const rawMood = toOptionalStr(q.mood);
+
+    const data = await service.batch2.getContextRankedRecommendations(req.user!, {
+      city: toOptionalStr(q.city),
+      cuisine: toOptionalStr(q.cuisine),
+      diet: rawDiet ? DietEnum.parse(rawDiet) : undefined,
+      jain_only: q.jain_only === 'true',
+      max_total: toOptionalNum(q.max_total),
+      max_eta: toOptionalNum(q.max_eta),
+      min_protein_g: toOptionalNum(q.min_protein_g),
+      max_calories: toOptionalNum(q.max_calories),
+      weather_override: rawWeather ? WeatherBucketEnum.parse(rawWeather) : undefined,
+      meal_window_override: rawWindow ? MealWindowEnum.parse(rawWindow) : undefined,
+      mood: rawMood ? MoodEnum.parse(rawMood) : undefined,
+      limit: toOptionalNum(q.limit),
+    });
+    res.json(data);
+  });
+
+  // --- Batch 2: Side-by-Side Option Comparator ---
+  app.post('/api/compare', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const body = CompareOptionsSchema.parse(req.body ?? {});
+    res.json(await service.batch2.compareOptions(req.user!, body));
+  });
+
+  // --- Batch 2: Curated Meal Collections ---
+  app.get('/api/collections', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const q = req.query;
+    const rawWeather = toOptionalStr(q.weather_override);
+    const rawWindow = toOptionalStr(q.meal_window_override);
+    res.json(
+      await service.batch2.listCollections(req.user!, {
+        city: toOptionalStr(q.city),
+        max_total: toOptionalNum(q.max_total),
+        max_eta: toOptionalNum(q.max_eta),
+        weather_override: rawWeather ? WeatherBucketEnum.parse(rawWeather) : undefined,
+        meal_window_override: rawWindow ? MealWindowEnum.parse(rawWindow) : undefined,
+        include_ineligible: q.include_ineligible === 'true',
+        limit: toOptionalNum(q.limit),
+      }),
+    );
+  });
+
+  app.get('/api/collections/:slug', requireAuth, requireScope('catalog:read'), async (req, res) => {
+    const q = req.query;
+    const rawWeather = toOptionalStr(q.weather_override);
+    const rawWindow = toOptionalStr(q.meal_window_override);
+    res.json(
+      await service.batch2.getCollection(req.user!, String(req.params.slug), {
+        city: toOptionalStr(q.city),
+        max_total: toOptionalNum(q.max_total),
+        max_eta: toOptionalNum(q.max_eta),
+        weather_override: rawWeather ? WeatherBucketEnum.parse(rawWeather) : undefined,
+        meal_window_override: rawWindow ? MealWindowEnum.parse(rawWindow) : undefined,
+        include_ineligible: q.include_ineligible === 'true',
+        limit: toOptionalNum(q.limit),
+      }),
+    );
+  });
+
   app.get('/api/restaurants', requireAuth, requireScope('catalog:read'), async (req, res) => {
     const q = req.query;
     const data = await service.searchRestaurants(req.user!, {
-      city: typeof q.city === 'string' ? q.city : undefined,
-      cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
-      query: typeof q.query === 'string' ? q.query : undefined,
+      city: toOptionalStr(q.city),
+      cuisine: toOptionalStr(q.cuisine),
+      query: toOptionalStr(q.query),
       diet: typeof q.diet === 'string' && q.diet.length > 0 ? DietEnum.parse(q.diet) : undefined,
       jain: q.jain === 'true',
       min_spice: toOptionalNum(q.min_spice),
